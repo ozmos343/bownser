@@ -1,4 +1,9 @@
-# Standalone IRC Bouncer Daemon (`irc-bouncer`)
+# Bownser (`irc-bouncer`)
+
+[![License: WTFPL](https://img.shields.io/badge/License-WTFPL-brightgreen.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)]()
+[![Zero External Dependencies](https://img.shields.io/badge/Dependencies-Zero%20(Stdlib)-success.svg)]()
+[![Vercel KV](https://img.shields.io/badge/Sync-Vercel%20KV%20%2F%20Upstash-black.svg)]()
 
 A resilient, zero-dependency Python 3.11+ daemon that maintains a persistent IRC connection, ingests incoming traffic to a Vercel serverless API backed by KV storage, and polls/consumes an outbound message queue with anti-flood rate pacing and command injection sanitization.
 
@@ -138,3 +143,10 @@ The test suite utilizes mocked IRC server sockets and mocked HTTP layers with 10
 ```bash
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
+
+---
+
+## License
+
+This project is licensed under the **WTFPL** (Do What The Fuck You Want To Public License) - see the [LICENSE](LICENSE) file for details.
+
