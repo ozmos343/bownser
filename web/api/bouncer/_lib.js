@@ -1,0 +1,289 @@
+// api/bouncer/_lib.js — shared helpers for the bouncer api.
+// zero dependencies: kv goes through the upstash rest api with global fetch,
+// so there is no persistent tcp socket anywhere in serverless (per spec),
+// and no npm install step. works with vercel kv (KV_REST_API_*) or a plain
+// upstash redis database (UPSTASH_REDIS_REST_*).
+//
+// env:
+//   KV_REST_API_URL / UPSTASH_REDIS_REST_URL
+//   KV_REST_API_TOKEN / UPSTASH_REDIS_REST_TOKEN
+//   BOUNCER_API_TOKEN        — daemon bearer token
+//   BOUNCER_UI_PASSCODE      — ui passcode (plaintext, fallback)
+//   BOUNCER_UI_PASSCODE_HASH — sha256 hex of the passcode (preferred)
+//   BOUNCER_UI_SECRET        — hmac secret for session cookies (falls back
+//                              to the passcode hash, then the passcode)
+
+const crypto = require('crypto');
+
+const MAX_HISTORY = 500;          // messages kept per channel
+const MAX_TEXT = 500;             // chars per message
+const MAX_EVENTS_PER_INGEST = 100;
+const MAX_BODY_BYTES = 256 * 1024;
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24h
+const ONLINE_MS = 60 * 1000;      // heartbeat fresher than this = online
+const STALE_MS = 5 * 60 * 1000;   // ... than this = stale, else offline
+
+const CHANNEL_RE = /^[#&][A-Za-z0-9_\-\[\]\\`^{}|]{1,50}$/;
+const NICK_RE = /^[A-Za-z0-9_\-\[\]\\`^{}|]{1,32}$/;
+
+// ---------------------------------------------------------------- kv ---
+
+function kvConfig() {
+  const url = (process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/$/, '');
+  const token = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '';
+  return { url, token };
+}
+
+function kvConfigured() {
+  const { url, token } = kvConfig();
+  return Boolean(url && token);
+}
+
+// run one or more redis commands via the rest pipeline endpoint.
+// commands: array of arrays, e.g. [['SADD','bouncer:channels','#x'],['GET','bouncer:status']]
+// returns the array of `result` values, in order.
+async function kvPipeline(commands) {
+  const { url, token } = kvConfig();
+  if (!url || !token) throw Object.assign(new Error('kv not configured'), { status: 503 });
+  const res = await fetch(`${url}/pipeline`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(commands),
+  });
+  if (!res.ok) throw Object.assign(new Error(`kv pipeline failed: ${res.status}`), { status: 502 });
+  const data = await res.json();
+  if (data.error) throw Object.assign(new Error(`kv error: ${data.error}`), { status: 502 });
+  return (Array.isArray(data) ? data : [data]).map((r) => (r && 'result' in r ? r.result : r));
+}
+
+async function kv(...command) {
+  const [result] = await kvPipeline([command]);
+  return result;
+}
+
+// ---------------------------------------------------------------- http ---
+
+function sendJson(res, status, obj) {
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(status).json(obj);
+}
+
+function sendError(res, status, message) {
+  sendJson(res, status, { ok: false, error: message });
+}
+
+// read a json body. vercel pre-parses req.body for application/json, but
+// fall back to reading the stream so the handlers also work under `vercel dev`
+// and plain node.
+async function readJson(req) {
+  if (req.body !== undefined && req.body !== null) {
+    if (typeof req.body === 'string') return req.body ? JSON.parse(req.body) : {};
+    if (typeof req.body === 'object') return req.body;
+  }
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) throw Object.assign(new Error('body too large'), { status: 413 });
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8');
+  if (!raw) return {};
+  return JSON.parse(raw);
+}
+
+function queryOf(req) {
+  if (req.query && typeof req.query === 'object') return req.query;
+  const host = req.headers.host || 'localhost';
+  return Object.fromEntries(new URL(req.url || '/', `http://${host}`).searchParams);
+}
+
+// ------------------------------------------------------------- auth ---
+
+function timingSafeEqual(a, b) {
+  const ba = Buffer.from(String(a));
+  const bb = Buffer.from(String(b));
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+function parseCookies(req) {
+  const out = {};
+  const header = req.headers.cookie || '';
+  for (const part of header.split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+
+function sessionSecret() {
+  return (
+    process.env.BOUNCER_UI_SECRET ||
+    process.env.BOUNCER_UI_PASSCODE_HASH ||
+    process.env.BOUNCER_UI_PASSCODE ||
+    ''
+  );
+}
+
+function signSession(exp) {
+  const payload = Buffer.from(JSON.stringify({ v: 1, exp })).toString('base64url');
+  const sig = crypto.createHmac('sha256', sessionSecret()).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifySession(token) {
+  if (!token || !sessionSecret()) return false;
+  const [payload, sig] = String(token).split('.');
+  if (!payload || !sig) return false;
+  const want = crypto.createHmac('sha256', sessionSecret()).update(payload).digest('base64url');
+  if (!timingSafeEqual(sig, want)) return false;
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    return data.v === 1 && typeof data.exp === 'number' && data.exp > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function sessionCookie(token, req) {
+  const secure = isHttps(req) ? '; Secure' : '';
+  return `bouncer_session=${token}; HttpOnly; SameSite=Strict; Path=/api/bouncer; Max-Age=${SESSION_TTL_MS / 1000}${secure}`;
+}
+
+function clearSessionCookie(req) {
+  const secure = isHttps(req) ? '; Secure' : '';
+  return `bouncer_session=; HttpOnly; SameSite=Strict; Path=/api/bouncer; Max-Age=0${secure}`;
+}
+
+function isHttps(req) {
+  const proto = req.headers['x-forwarded-proto'] || '';
+  const host = req.headers.host || '';
+  return proto === 'https' || (!host.startsWith('localhost') && !host.startsWith('127.'));
+}
+
+// the ui session: cookie first, bearer session token as a fallback.
+function authedUi(req) {
+  const cookies = parseCookies(req);
+  if (verifySession(cookies.bouncer_session)) return true;
+  const auth = req.headers.authorization || '';
+  if (auth.startsWith('Bearer ') && verifySession(auth.slice(7).trim())) return true;
+  return false;
+}
+
+function authedDaemon(req) {
+  const token = process.env.BOUNCER_API_TOKEN || '';
+  if (!token) return false;
+  const auth = req.headers.authorization || '';
+  if (!auth.startsWith('Bearer ')) return false;
+  return timingSafeEqual(auth.slice(7).trim(), token);
+}
+
+function requireUi(req, res) {
+  if (authedUi(req)) return true;
+  sendError(res, 401, 'unauthorized');
+  return false;
+}
+
+function requireDaemon(req, res) {
+  if (authedDaemon(req)) return true;
+  sendError(res, 401, 'unauthorized');
+  return false;
+}
+
+function passcodeMatches(passcode) {
+  if (typeof passcode !== 'string' || !passcode) return false;
+  const hash = process.env.BOUNCER_UI_PASSCODE_HASH;
+  if (hash) {
+    const digest = crypto.createHash('sha256').update(passcode).digest('hex');
+    return timingSafeEqual(digest, hash.toLowerCase());
+  }
+  const plain = process.env.BOUNCER_UI_PASSCODE || '';
+  if (!plain) return false;
+  return timingSafeEqual(passcode, plain);
+}
+
+// ------------------------------------------------------- validation ---
+
+function normalizeChannel(input) {
+  if (typeof input !== 'string') return null;
+  let chan = input.trim();
+  if (!chan) return null;
+  if (!chan.startsWith('#') && !chan.startsWith('&')) chan = `#${chan}`;
+  if (!CHANNEL_RE.test(chan)) return null;
+  return chan;
+}
+
+function channelKey(chan) {
+  return `bouncer:msgs:${chan.toLowerCase()}`;
+}
+
+function validNick(nick) {
+  return typeof nick === 'string' && NICK_RE.test(nick);
+}
+
+function cleanText(text) {
+  if (typeof text !== 'string') return null;
+  const t = text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '').trim();
+  if (!t || t.length > MAX_TEXT) return null;
+  return t;
+}
+
+function newId() {
+  return crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${crypto.randomBytes(8).toString('hex')}`;
+}
+
+// timestamps: the api speaks milliseconds, but daemons speak seconds as
+// often as not. a value below 1e11 can only be seconds (ms today is ~1.8e12;
+// 1e11 ms is 1973), so scale it. anything invalid or missing becomes now.
+// (nov 29, 2026: the daemon sent seconds, and every message rendered as
+// 12:52:22 on jan 21 1970 — the seconds-of-day preserved, the date lost.)
+function normalizeTs(ts) {
+  const n = Number(ts);
+  if (!Number.isFinite(n) || n <= 0) return Date.now();
+  if (n < 1e11) return n * 1000;
+  return n;
+}
+
+// normalize one inbound event into the stored message shape, or null if bad.
+function normalizeEvent(ev) {
+  if (!ev || typeof ev !== 'object') return null;
+  const channel = normalizeChannel(ev.channel);
+  if (!channel) return null;
+  const text = cleanText(ev.text);
+  if (text === null) return null;
+  const nick = typeof ev.nick === 'string' && ev.nick ? ev.nick.slice(0, 32) : 'unknown';
+  const type = ['message', 'action', 'join', 'part', 'quit', 'notice', 'system'].includes(ev.type) ? ev.type : 'message';
+  const direction = ev.direction === 'out' ? 'out' : 'in';
+  const ts = normalizeTs(ev.ts);
+  return { id: typeof ev.id === 'string' && ev.id ? ev.id.slice(0, 64) : newId(), ts, type, channel, nick, text, direction };
+}
+
+function statusOf(raw) {
+  let s = null;
+  try { s = raw ? JSON.parse(raw) : null; } catch { s = null; }
+  const ts = s && Number.isFinite(Number(s.ts)) ? Number(s.ts) : null;
+  const ageMs = ts ? Date.now() - ts : null;
+  const online = ageMs !== null && ageMs <= ONLINE_MS;
+  const stale = ageMs !== null && ageMs > ONLINE_MS && ageMs <= STALE_MS;
+  return {
+    nick: (s && s.nick) || null,
+    server: (s && s.server) || null,
+    ts,
+    ageMs,
+    online,
+    stale,
+    state: online ? 'online' : stale ? 'stale' : 'offline',
+  };
+}
+
+module.exports = {
+  MAX_HISTORY, MAX_TEXT, MAX_EVENTS_PER_INGEST, SESSION_TTL_MS,
+  kv, kvPipeline, kvConfigured,
+  sendJson, sendError, readJson, queryOf,
+  timingSafeEqual, parseCookies, signSession, verifySession,
+  sessionCookie, clearSessionCookie, isHttps,
+  authedUi, authedDaemon, requireUi, requireDaemon, passcodeMatches,
+  normalizeChannel, channelKey, validNick, cleanText, newId, normalizeEvent, normalizeTs, statusOf,
+};

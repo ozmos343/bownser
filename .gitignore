@@ -1,11 +1,22 @@
 # Environment secrets and credentials
 .env
 .env.*
+.env.local
+**/.env
+**/.env.*
+**/.env.local
 !.env.example
+!**/.env.example
 *.pem
 *.key
 *.cert
 service-account*.json
+
+# Node & Vercel
+node_modules/
+**/node_modules/
+.vercel/
+**/.vercel/
 
 # Process IDs and runtime state
 *.pid

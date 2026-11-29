@@ -1,0 +1,181 @@
+# irc bouncer — subdirectory web ui + kv api
+
+the web frontend of the `irc-bouncer` repo — it lives in `web/` here,
+the daemon itself is the repo root (`main.py`, `bouncer/`). a web irc
+client that lives under a subdirectory, not a subdomain:
+`casuconsulto.click/hardchats`, with serverless api routes at
+`/api/bouncer/*`, backed by vercel kv / upstash redis. the local daemon
+holds the only irc connection; the browser never touches irc directly,
+and no serverless function holds a tcp socket — everything crosses kv
+over https.
+
+```
+browser --https--> /hardchats (static) + /api/bouncer/* (serverless)
+daemon  --https--> POST /api/bouncer/ingest   (channel traffic -> kv)
+daemon  --https--> GET  /api/bouncer/outbox   (your sends <- kv)
+daemon  --https--> POST /api/bouncer/ack      (confirm sent)
+```
+
+## layout
+
+```
+web/
+  hardchats/index.html   static ui (served at /hardchats)
+  hardchats/app.js       login, channels, polling log, composer
+  hardchats/style.css    direction 04: true black, phosphor green + amber
+  api/bouncer/_lib.js  kv rest client, auth, validation (not a route)
+  api/bouncer/auth.js     POST /api/bouncer/auth        (ui login, sets cookie)
+  api/bouncer/ingest.js   POST /api/bouncer/ingest      (daemon bearer)
+  api/bouncer/messages.js GET  /api/bouncer/messages    (ui session)
+  api/bouncer/send.js     POST /api/bouncer/send        (ui session)
+  api/bouncer/outbox.js   GET  /api/bouncer/outbox      (daemon bearer)
+  api/bouncer/ack.js      POST /api/bouncer/ack         (daemon bearer)
+  api/bouncer/status.js   GET  /api/bouncer/status      (ui session, cheap poll)
+  scripts/outbox-poller.mjs   daemon-side sketch: peek, send, ack
+  scripts/merge-into-hub.sh   copy hardchats/ + api/ into projects-hub
+  .env.example  vercel.json  package.json (zero dependencies)
+```
+
+## setup
+
+1. **kv store.** in vercel: storage → create kv (upstash redis) and attach
+   it to the project — that fills in `KV_REST_API_URL` /
+   `KV_REST_API_TOKEN` automatically. or create a database at
+   upstash.com and set `UPSTASH_REDIS_REST_URL` /
+   `UPSTASH_REDIS_REST_TOKEN` instead. the code accepts either pair.
+2. **secrets.** generate and set on the vercel project
+   (settings → environment variables):
+   ```sh
+   openssl rand -hex 32                        # BOUNCER_API_TOKEN
+   openssl rand -hex 32                        # BOUNCER_UI_SECRET
+   printf '%s' 'your-passcode' | sha256sum     # BOUNCER_UI_PASSCODE_HASH
+   ```
+   | var | what it is |
+   | --- | --- |
+   | `KV_REST_API_URL` / `KV_REST_API_TOKEN` | kv rest endpoint + token |
+   | `BOUNCER_API_TOKEN` | daemon bearer token |
+   | `BOUNCER_UI_PASSCODE_HASH` | sha256 hex of the ui passcode (preferred) |
+   | `BOUNCER_UI_PASSCODE` | plaintext passcode (fallback if no hash set) |
+   | `BOUNCER_UI_SECRET` | hmac secret signing session cookies (falls back to the passcode hash) |
+3. **deploy.** two shapes, same files:
+   - *standalone test:* deploy this folder as its own vercel project
+     (`vercel deploy --prod` from a temp copy, per the usual cli flow).
+     the ui is then at `<project>.vercel.app/hardchats`.
+   - *the real home:* `./scripts/merge-into-hub.sh`, then set the env vars
+     on the **projects-hub** project and redeploy the hub with the
+     extended deploy set — `index.html + assets/ + how-i-use-ai/ +
+     infra/ + hardchats/ + api/ + .vercel/`. the `api/` and `hardchats/`
+     dirs are new; the old deploy set without them 404s the ui.
+     the ui is then at `casuconsulto.click/hardchats`, no dns change.
+4. **daemon.** wire your local daemon to the three daemon endpoints
+   (curl below), or start from `scripts/outbox-poller.mjs`, which
+   peeks at the outbox and acks only what it actually sent
+   (dry-run by default; `--live` once its `sendToIrc()` is wired).
+
+## api
+
+all `/api/bouncer/*` routes return `{ ok: true, ... }` or
+`{ ok: false, error: "..." }`. unauthenticated requests get `401`.
+validation failures get `400`. kv down gets `503` (not configured)
+or `502` (unreachable). message text is capped at 500 chars,
+channels must match `#[A-Za-z0-9_-…]{1,50}`, ingest takes at most
+100 events per call, history is trimmed to the last 500 per channel.
+
+### POST /api/bouncer/auth — ui login
+```sh
+curl -s -c cookies.txt -X POST https://casuconsulto.click/api/bouncer/auth \
+  -H 'Content-Type: application/json' -d '{"passcode":"..."}'
+# -> { "ok": true, "exp": 1796... } + HttpOnly, SameSite=Strict cookie
+#    (Secure on https). DELETE /api/bouncer/auth logs out.
+```
+
+### POST /api/bouncer/ingest — daemon bearer
+```sh
+curl -s -X POST https://casuconsulto.click/api/bouncer/ingest \
+  -H "Authorization: Bearer $BOUNCER_API_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"events":[{"channel":"#chan","nick":"someone","text":"hi","type":"message"}],
+       "status":{"nick":"oz","server":"irc.example","ts":1796000000000}}'
+# -> { "ok": true, "accepted": 1, "rejected": 0, "channels": ["#chan"] }
+```
+event `type`: `message | action | join | part | quit | notice | system`.
+`status.ts` is the heartbeat the ui's online pill reads: fresh within
+60s = online, within 5min = stale, older = offline.
+
+### GET /api/bouncer/messages — ui session
+```sh
+curl -s -b cookies.txt 'https://casuconsulto.click/api/bouncer/messages?channel=%23chan&limit=100'
+# no channel: { ok, channels, status, messages: [] } (bootstrap + session check)
+# with channel: + { channel, messages: [{ id, ts, type, channel, nick, text, direction }] }
+# &after=<unix-ms> filters by time; &after=<id> returns messages after that id.
+```
+
+### POST /api/bouncer/send — ui session
+```sh
+curl -s -b cookies.txt -X POST https://casuconsulto.click/api/bouncer/send \
+  -H 'Content-Type: application/json' -d '{"channel":"#chan","text":"hello","kind":"message"}'
+# -> { "ok": true, "id": "..." }
+# kind: message | action | join | part. "/me ..." text becomes an action.
+```
+
+### GET /api/bouncer/outbox + POST /api/bouncer/ack — daemon bearer
+```sh
+curl -s 'https://casuconsulto.click/api/bouncer/outbox?limit=20' \
+  -H "Authorization: Bearer $BOUNCER_API_TOKEN"
+# -> { "ok": true, "items": [{ id, ts, channel, text, kind }], "count": 1, "popped": false }
+# default is a peek: items stay queued until acked, so a daemon crash
+# between read and send loses nothing. ?pop=1 pops destructively instead.
+curl -s -X POST https://casuconsulto.click/api/bouncer/ack \
+  -H "Authorization: Bearer $BOUNCER_API_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"ids":["..."]}'
+# -> { "ok": true, "acked": ["..."], "missing": [] }
+```
+
+### GET /api/bouncer/status — ui session
+```sh
+curl -s -b cookies.txt https://casuconsulto.click/api/bouncer/status
+# -> { "ok": true, "channels": ["#chan"], "status": { nick, server, ts, ageMs, online, stale, state } }
+```
+
+## kv data model
+
+| key | type | contents |
+| --- | --- | --- |
+| `bouncer:channels` | set | channel names seen or joined |
+| `bouncer:msgs:<channel>` | list | json messages, `RPUSH` + `LTRIM -500`, `{ id, ts, type, channel, nick, text, direction }` |
+| `bouncer:outbox` | list | json outbound items, `{ id, ts, channel, text, kind }` |
+| `bouncer:status` | string | json `{ nick, server, ts }` heartbeat |
+
+## ui behavior
+
+- login gate: the log only renders after `/auth` succeeds; a 401
+  mid-session drops back to the login form.
+- channel sidebar (horizontal bar on mobile), daemon status pill
+  (online / stale / offline + nick, server, seconds since heartbeat).
+- message log: timestamp, nick, body; own messages amber with a
+  `you` nick, `/me` actions pink italic, joins/parts muted.
+  auto-scrolls only while you are already at the bottom.
+- composer: enter sends; `/me <action>`, `/join #chan`, `/part`.
+  sends render optimistically as pending until the daemon's echo
+  arrives via ingest.
+- polling: ~1750ms while the tab is visible, 10s while hidden,
+  plus an immediate poll when the tab comes back.
+
+## deliberate choices
+
+- **kv over rest, zero deps.** no `@upstash/redis` install, no tcp
+  sockets in serverless — the functions are plain `fetch` calls,
+  which is also why this deploys into the static hub project with
+  nothing but an `api/` dir added.
+- **outbox peek + ack, not pop.** at-least-once delivery for the
+  daemon; a crash cannot eat a message. `?pop=1` exists for
+  daemons that prefer at-most-once.
+- **sends are not written to history.** the daemon's ingest of its
+  own echo is the single source of truth for the log, so a message
+  can never appear twice. the ui shows it as pending meanwhile.
+- **sessions are hmac-signed, 24h, `HttpOnly; SameSite=Strict`.**
+  `Secure` is set on https and omitted on plain localhost so
+  `vercel dev` still works. the passcode itself is never stored —
+  only its sha256 is compared.
+- **no-js note.** the client needs javascript (log, polling,
+  composer are all client-side); the page says so in a `<noscript>`
+  block rather than pretending otherwise.

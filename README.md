@@ -4,6 +4,14 @@ A resilient, zero-dependency Python 3.11+ daemon that maintains a persistent IRC
 
 Decoupled from `extendobot` so it can run locally or be moved to a remote VM/container without code modifications.
 
+## Web frontend
+
+The browser UI for this daemon lives in `web/` in this repo: a static
+client at `/hardchats` plus serverless API routes at `/api/bouncer/*`,
+backed by Vercel KV / Upstash Redis. See `web/README.md` for the setup
+(KV store, env vars, deploy) — the daemon talks to it over
+`POST /ingest`, `GET /outbox`, and `POST /ack`.
+
 ---
 
 ## Architecture & Features

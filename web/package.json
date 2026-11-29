@@ -1,0 +1,1 @@
+{"description":"Subdirectory IRC bouncer web UI + KV API for Vercel serverless (no persistent sockets)","engines":{"node":">=18"},"name":"irc-bouncer","private":true,"version":"1.0.0"}

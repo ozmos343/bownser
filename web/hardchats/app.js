@@ -1,0 +1,286 @@
+// bouncer ui — plain js, no framework, no build step.
+// talks only to same-origin /api/bouncer/*, session via HttpOnly cookie.
+// polling: 1750ms while the tab is visible, 10000ms while hidden.
+'use strict';
+
+const API = '/api/bouncer';
+const POLL_VISIBLE_MS = 1750;
+const POLL_HIDDEN_MS = 10000;
+
+const $ = (id) => document.getElementById(id);
+const loginView = $('loginView'), appView = $('appView');
+const loginForm = $('loginForm'), passcodeInput = $('passcode'), loginError = $('loginError');
+const channelList = $('channelList'), logEl = $('log'), emptyState = $('emptyState');
+const composer = $('composer'), msgInput = $('msgInput'), chanLabel = $('chanLabel');
+const joinForm = $('joinForm'), joinInput = $('joinInput');
+const statusPill = $('statusPill'), statusMeta = $('statusMeta'), logoutBtn = $('logoutBtn');
+
+let channels = [];
+let current = null;          // current channel name
+let lastId = null;           // id of newest message rendered (for ?after=)
+let lastTs = 0;
+let seenIds = new Set();
+let pending = [];            // optimistic own messages awaiting the daemon echo
+let pollTimer = null;
+let authed = false;
+
+async function api(path, opts) {
+  const res = await fetch(API + path, Object.assign({ credentials: 'same-origin' }, opts || {}));
+  let data = null;
+  try { data = await res.json(); } catch { /* non-json body */ }
+  return { res, data };
+}
+
+function fmtTime(ts) {
+  const d = new Date(ts);
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+}
+
+function nickColor(nick) {
+  // stable hue per nick from the neon trio + amber, hashed, not random.
+  const palette = ['#39ff6a', '#22d3ee', '#ff2e88', '#ffb000', '#c9e8cf'];
+  let h = 0;
+  for (const ch of nick) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return palette[h % palette.length];
+}
+
+function renderMessage(m) {
+  const row = document.createElement('div');
+  row.className = 'msg' + (m.type === 'action' ? ' action' : '') + (m.direction === 'out' ? ' out' : '') + ((m.type === 'join' || m.type === 'part' || m.type === 'quit' || m.type === 'system') ? ' sys' : '');
+  row.dataset.id = m.id;
+
+  const ts = document.createElement('span');
+  ts.className = 'ts';
+  ts.textContent = fmtTime(m.ts);
+  const nick = document.createElement('span');
+  nick.className = 'nick';
+  nick.textContent = m.direction === 'out' ? 'you' : m.nick;
+  if (m.direction !== 'out' && m.type !== 'join' && m.type !== 'part') nick.style.color = nickColor(m.nick);
+  const body = document.createElement('span');
+  body.className = 'body';
+  body.textContent = m.type === 'action' ? `* ${m.nick} ${m.text}` : m.text;
+
+  row.append(ts, nick, body);
+  return row;
+}
+
+function nearBottom() {
+  return logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 80;
+}
+
+function appendMessages(msgs) {
+  if (!msgs.length) return;
+  const stick = nearBottom();
+  for (const m of msgs) {
+    if (seenIds.has(m.id)) continue;
+    seenIds.add(m.id);
+    lastId = m.id;
+    if (m.ts > lastTs) lastTs = m.ts;
+    // an inbound message matching something you just sent is the daemon's
+    // echo of it, not a second message: drop the optimistic "you" row and
+    // render the echo in its place, under the nick that relayed it. the
+    // echo is the confirmed copy, so it takes the row's spot.
+    // matching is by channel + text only — the echo's timestamp comes
+    // from the daemon's clock and can't be trusted to sit near the send
+    // time (nov 29: the daemon sent seconds, the echo looked 56 years
+    // old, and the old ts-windowed match never fired). the previous
+    // version removed the pending row AND skipped the echo, so the
+    // message vanished until reload — that was the bug.
+    const pi = pending.findIndex((p) => p.channel === m.channel && p.text === m.text);
+    if (pi >= 0) {
+      const row = logEl.querySelector(`[data-pending="${pending[pi].id}"]`);
+      if (row) row.remove();
+      pending.splice(pi, 1);
+    }
+    logEl.appendChild(renderMessage(m));
+  }
+  emptyState.hidden = logEl.children.length > 0;
+  if (stick) logEl.scrollTop = logEl.scrollHeight;
+}
+
+function renderPending(p) {
+  const row = renderMessage({ id: p.id, ts: p.ts, type: p.kind === 'action' ? 'action' : 'message', channel: p.channel, nick: 'you', text: p.text, direction: 'out' });
+  row.classList.add('pending');
+  row.dataset.pending = p.id;
+  logEl.appendChild(row);
+  emptyState.hidden = true;
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+function renderChannels() {
+  channelList.innerHTML = '';
+  if (!channels.length) {
+    const li = document.createElement('li');
+    li.className = 'none';
+    li.textContent = 'no channels yet — /join #one';
+    channelList.appendChild(li);
+    return;
+  }
+  for (const ch of channels) {
+    const li = document.createElement('li');
+    if (ch === current) li.className = 'active';
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = ch;
+    b.addEventListener('click', () => switchChannel(ch));
+    li.appendChild(b);
+    channelList.appendChild(li);
+  }
+}
+
+function renderStatus(status) {
+  if (!status) return;
+  statusPill.className = 'pill ' + status.state;
+  statusPill.textContent = '● ' + status.state;
+  const bits = [];
+  if (status.nick) bits.push(status.nick);
+  if (status.server) bits.push(status.server);
+  if (status.ts) bits.push('seen ' + Math.max(0, Math.round((Date.now() - status.ts) / 1000)) + 's ago');
+  statusMeta.textContent = bits.join(' · ');
+}
+
+function showLogin() {
+  authed = false;
+  loginView.hidden = false;
+  appView.hidden = true;
+  logoutBtn.hidden = true;
+  stopPolling();
+  passcodeInput.focus();
+}
+
+function showApp() {
+  authed = true;
+  loginView.hidden = true;
+  appView.hidden = false;
+  logoutBtn.hidden = false;
+  msgInput.focus();
+}
+
+async function bootstrap() {
+  const { res, data } = await api('/messages');
+  if (res.status === 401 || !data || !data.ok) { showLogin(); return; }
+  channels = data.channels || [];
+  renderStatus(data.status);
+  renderChannels();
+  showApp();
+  if (!current && channels.length) switchChannel(channels[0]);
+  startPolling();
+}
+
+async function poll() {
+  if (!authed) return;
+  const q = current ? `?channel=${encodeURIComponent(current)}&limit=100${lastId ? '&after=' + encodeURIComponent(lastId) : ''}` : '';
+  const { res, data } = await api('/messages' + q);
+  if (res.status === 401) { showLogin(); return; }
+  if (!data || !data.ok) return; // transient kv/server error: keep polling
+  if (data.channels) { channels = data.channels; renderChannels(); }
+  renderStatus(data.status);
+  if (data.messages) appendMessages(data.messages);
+}
+
+function startPolling() {
+  stopPolling();
+  const tick = async () => {
+    await poll();
+    pollTimer = setTimeout(tick, document.hidden ? POLL_HIDDEN_MS : POLL_VISIBLE_MS);
+  };
+  pollTimer = setTimeout(tick, POLL_VISIBLE_MS);
+}
+
+function stopPolling() {
+  if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+}
+
+document.addEventListener('visibilitychange', () => {
+  // next tick picks up the new interval; also poll immediately on return.
+  if (!document.hidden && authed) poll();
+});
+
+function switchChannel(ch) {
+  if (!channels.includes(ch)) channels = [...channels, ch].sort();
+  current = ch;
+  lastId = null;
+  lastTs = 0;
+  seenIds = new Set();
+  pending = [];
+  logEl.innerHTML = '';
+  emptyState.hidden = false;
+  chanLabel.textContent = ch;
+  renderChannels();
+  poll();
+}
+
+async function sendCurrent(kind, text, channel) {
+  const { res, data } = await api('/send', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ channel: channel || current, text, kind }),
+  });
+  if (res.status === 401) { showLogin(); return false; }
+  if (!data || !data.ok) {
+    alert('send failed: ' + (data && data.error ? data.error : res.status));
+    return false;
+  }
+  return true;
+}
+
+composer.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const raw = msgInput.value.trim();
+  if (!raw || !current) return;
+  msgInput.value = '';
+
+  if (raw.startsWith('/join ')) {
+    const ch = raw.slice(6).trim();
+    if (!ch) return;
+    const target = ch.startsWith('#') || ch.startsWith('&') ? ch : '#' + ch;
+    if (await sendCurrent('join', '', target)) switchChannel(target);
+    return;
+  }
+  if (raw === '/part') {
+    await sendCurrent('part', '');
+    return;
+  }
+  let kind = 'message';
+  let text = raw;
+  if (raw.startsWith('/me ')) { kind = 'action'; text = raw.slice(4); }
+  const optimistic = { id: 'local-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8), ts: Date.now(), channel: current, text, kind };
+  if (await sendCurrent(kind, text)) {
+    pending.push(optimistic);
+    renderPending(optimistic);
+  }
+});
+
+joinForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const raw = joinInput.value.trim().replace(/^\/join\s+/, '');
+  joinInput.value = '';
+  if (!raw || !current) return;
+  const target = raw.startsWith('#') || raw.startsWith('&') ? raw : '#' + raw;
+  if (await sendCurrent('join', '', target)) switchChannel(target);
+});
+
+loginForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  loginError.hidden = true;
+  const { res, data } = await api('/auth', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ passcode: passcodeInput.value }),
+  });
+  passcodeInput.value = '';
+  if (res.ok && data && data.ok) {
+    current = null;
+    bootstrap();
+  } else {
+    loginError.hidden = false;
+    passcodeInput.focus();
+  }
+});
+
+logoutBtn.addEventListener('click', async () => {
+  await api('/auth', { method: 'DELETE' });
+  showLogin();
+});
+
+bootstrap();

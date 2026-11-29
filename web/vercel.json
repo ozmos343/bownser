@@ -1,0 +1,1 @@
+{"$schema": "https://openapi.vercel.sh/vercel.json", "headers": [{"headers": [{"key": "Cache-Control", "value": "no-store"}], "source": "/api/bouncer/(.*)"}, {"headers": [{"key": "Cache-Control", "value": "public, max-age=0, must-revalidate"}], "source": "/hardchats/(.*)"}]}
