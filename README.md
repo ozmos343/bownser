@@ -1,0 +1,132 @@
+# Standalone IRC Bouncer Daemon (`irc-bouncer`)
+
+A resilient, zero-dependency Python 3.11+ daemon that maintains a persistent IRC connection, ingests incoming traffic to a Vercel serverless API backed by KV storage, and polls/consumes an outbound message queue with anti-flood rate pacing and command injection sanitization.
+
+Decoupled from `extendobot` so it can run locally or be moved to a remote VM/container without code modifications.
+
+---
+
+## Architecture & Features
+
+```
+               +-------------------------------------------+
+               |             IRC Network                   |
+               | (Libera.Chat / OFTC / custom IRCd)        |
+               +---------------------+---------------------+
+                                     | TLS (SNI) + SASL
+                                     v
+                       +---------------------------+
+                       |      irc-bouncer          |
+                       |  - Reconnect Loop         |
+                       |  - Ingest Batch Buffer    |
+                       |  - Rate-Limited Outbox    |
+                       |  - NDJSON Daily Logger    |
+                       +-------+-----------+-------+
+                               |           ^
+            POST /ingest (Batch)|           | GET /outbox + POST /ack
+                               v           |
+                       +---------------------------+
+                       | Vercel Serverless API     |
+                       | (casuconsulto.click/api)  |
+                       +---------------------------+
+```
+
+1. **Persistent Connection & Auto-Reconnect Loop:**
+   - Native TLS socket with SNI (`ssl.create_default_context()`).
+   - SASL PLAIN authentication handshake and NickServ support.
+   - PING/PONG keepalive handling and channel auto-join on reconnect.
+   - Exponential backoff with random jitter (`1s` -> `2s` -> `4s` ... up to `60s`), resetting after 30 seconds of stable uptime.
+
+2. **Inbound Buffering & Ingest (`POST /ingest`):**
+   - Captures `PRIVMSG`, `NOTICE`, `JOIN`, `PART`, `QUIT`, `NICK`, `TOPIC` (and RPL_TOPIC `332`), and `MODE` events.
+   - Formats structured payloads `{ id, ts, type, channel, nick, target, text }`.
+   - Batches events every `INGEST_FLUSH_MS` (default `300ms`).
+   - Bounded in-memory retry buffer (capped at `MAX_INGEST_BUFFER_SIZE=5000` events) prevents memory exhaustion and drops oldest items only under sustained API outages without crashing the IRC socket.
+
+3. **Outbound Queue Consumption (`GET /outbox` + `POST /ack`):**
+   - Polls `GET ${BOUNCER_API_BASE}/outbox` on a timer with adaptive idle backoff (`1500ms` -> `3000ms`).
+   - Handles payloads of `{ id, ts, channel, text, kind }` (`privmsg`, `action`, `join`, `part`, `raw`).
+   - **Anti-Flood Rate Limiter:** Strictly paces commands according to `IRC_SEND_DELAY_MS` (default `700ms`) to avoid IRC `Excess Flood` server disconnects.
+   - **Command Injection Prevention:** Strips null bytes, splits multi-line messages safely across distinct protocol lines, and prevents CRLF header injection.
+   - **Acknowledgment & Echo:** Calls `POST ${BOUNCER_API_BASE}/ack` with sent IDs and mirrors confirmed sent messages back into the ingest buffer/log for optimistic UI synchronization.
+
+4. **Cold Log Archival:**
+   - Appends all events locally to daily NDJSON files (`logs/irc-YYYY-MM-DD.ndjson`).
+   - When `ARCHIVE_TO_DRIVE=true`, a background task flushes closed daily snapshots to Google Drive on `ARCHIVE_FLUSH_INTERVAL_SEC` intervals in an isolated thread without stalling the event loop.
+
+5. **Graceful Shutdown:**
+   - Intercepts `SIGINT` and `SIGTERM` signals (compatible with Windows and Linux).
+   - Drains the outbound send queue, performs a final flush of buffered inbound events to `/ingest`, and cleanly sends `QUIT :Bouncer disconnecting`.
+
+---
+
+## Configuration
+
+Settings can be specified via environment variables or a `.env` file in the working directory (copy from `.env.example`).
+
+| Variable | Default | Description |
+|---|---|---|
+| `IRC_SERVER` | `irc.libera.chat` | IRC server hostname |
+| `IRC_PORT` | `6697` | Port (default 6697 for TLS) |
+| `IRC_TLS` | `true` | Enable TLS (`true`/`false`) |
+| `IRC_NICK` | `bouncer_bot` | IRC bot nickname |
+| `IRC_USER` | `bouncer` | IRC ident/username |
+| `IRC_REALNAME` | `IRC Bouncer Daemon` | IRC real name / GECOS |
+| `IRC_SASL_USER` | `None` | Optional SASL PLAIN username |
+| `IRC_SASL_PASS` | `None` | Optional SASL PLAIN password |
+| `IRC_CHANNELS` | `#test` | Comma-separated list of channels |
+| `BOUNCER_API_BASE` | `https://casuconsulto.click/api/bouncer` | Vercel API endpoint |
+| `BOUNCER_API_TOKEN` | `""` | Shared Bearer token for authentication |
+| `INGEST_FLUSH_MS` | `300` | Inbound batch flush interval (ms) |
+| `OUTBOX_POLL_MS` | `1500` | Outbox polling interval (ms) |
+| `MAX_HISTORY_PER_CHAN` | `500` | Ingest history ceiling per channel |
+| `MAX_INGEST_BUFFER_SIZE`| `5000` | Hard cap on in-memory retry buffer |
+| `IRC_SEND_DELAY_MS` | `700` | Minimum delay between outbound IRC lines |
+| `ARCHIVE_TO_DRIVE` | `false` | Enable Google Drive cold archival |
+| `ARCHIVE_FLUSH_INTERVAL_SEC` | `3600` | Cold archival flush interval |
+| `LOG_DIR` | `logs` | Directory for local daily NDJSON files |
+| `DRIVE_FOLDER_ID` | `None` | Target Google Drive folder ID |
+
+---
+
+## Windows Desktop & Autorun Setup (No WSL Required)
+
+You do **not** need WSL or an open terminal to run `irc-bouncer`.
+
+### One-Click Controls (Double-Click in Windows Explorer)
+- **`install-autorun.bat`** (or `install-irc-bouncer-autorun.bat` in the workspace root):
+  Registers a silent Windows Startup shortcut. Once installed, `irc-bouncer` starts automatically every time you log on or turn on your laptop. Also starts it immediately.
+- **`start-bouncer.bat`** (or `start-irc-bouncer.bat`):
+  Launches the bouncer silently in the background via `pythonw.exe` (no black console window staying open).
+- **`status-bouncer.bat`** (or `status-irc-bouncer.bat`):
+  Checks if the daemon is currently running (shows PID, memory, uptime) and prints the last 15 lines of `logs\bouncer-daemon.log`.
+- **`stop-bouncer.bat`** (or `stop-irc-bouncer.bat`):
+  Gracefully terminates the background daemon.
+- **`uninstall-autorun.bat`**:
+  Removes the Windows Startup shortcut and stops the daemon.
+
+---
+
+## Quickstart
+
+### 1. Configure `.env`
+```bash
+cp .env.example .env
+# Edit .env with your credentials and channel list
+```
+
+### 2. Run the Daemon
+```bash
+python main.py
+```
+
+Or pass command-line overrides:
+```bash
+python main.py --server irc.libera.chat --port 6697 --nick casu_bouncer --channels "#casuconsulto,#bots" --verbose
+```
+
+### 3. Run Tests
+The test suite utilizes mocked IRC server sockets and mocked HTTP layers with 100% standard library `unittest`:
+```bash
+python -m unittest discover -s tests -p "test_*.py" -v
+```

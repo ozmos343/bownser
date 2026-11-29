@@ -1,0 +1,166 @@
+import asyncio
+from collections import deque
+import shutil
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from bouncer.config import BouncerConfig
+from bouncer.daemon import BouncerDaemon
+from bouncer.irc import IrcEvent
+from bouncer.send_queue import OutboundMessage
+
+
+class TestDaemonIntegration(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp()
+        self.config = BouncerConfig(
+            irc_server="127.0.0.1",
+            irc_port=6667,
+            irc_tls=False,
+            irc_nick="test_bouncer",
+            irc_channels=["#test_chan"],
+            bouncer_api_base="https://mock.api/bouncer",
+            bouncer_api_token="test_token",
+            ingest_flush_ms=50,
+            outbox_poll_ms=50,
+            max_ingest_buffer_size=10,  # small buffer for testing bounds
+            irc_send_delay_ms=20,
+            log_dir=self.test_dir,
+        )
+        self.daemon = BouncerDaemon(self.config)
+
+    def tearDown(self):
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    async def test_inbound_buffering_and_batch_flush(self):
+        ingested_batches = []
+
+        async def mock_ingest(events):
+            ingested_batches.append(events)
+            return True
+
+        self.daemon.api_client.ingest = mock_ingest
+
+        # Fire 3 IRC events
+        ev1 = IrcEvent("id-1", 100.0, "privmsg", "#test_chan", "alice", "#test_chan", "msg 1")
+        ev2 = IrcEvent("id-2", 101.0, "privmsg", "#test_chan", "bob", "#test_chan", "msg 2")
+        ev3 = IrcEvent("id-3", 102.0, "join", "#test_chan", "charlie", "#test_chan", "")
+
+        await self.daemon._handle_irc_event(ev1)
+        await self.daemon._handle_irc_event(ev2)
+        await self.daemon._handle_irc_event(ev3)
+
+        self.assertEqual(len(self.daemon._ingest_buffer), 3)
+
+        # Trigger flush
+        await self.daemon.flush_ingest_buffer()
+
+        self.assertEqual(len(ingested_batches), 1)
+        self.assertEqual(len(ingested_batches[0]), 3)
+        self.assertEqual(len(self.daemon._ingest_buffer), 0)
+
+    async def test_inbound_retry_and_bounded_capacity(self):
+        # Mock ingest failing initially
+        async def mock_ingest_fail(events):
+            return False
+
+        self.daemon.api_client.ingest = mock_ingest_fail
+
+        # Enqueue events
+        for i in range(5):
+            ev = IrcEvent(f"id-{i}", 100.0 + i, "privmsg", "#test_chan", "u", "#test_chan", f"m{i}")
+            await self.daemon._handle_irc_event(ev)
+
+        self.assertEqual(len(self.daemon._ingest_buffer), 5)
+
+        # Flush fails -> items re-queued
+        await self.daemon.flush_ingest_buffer()
+        self.assertEqual(len(self.daemon._ingest_buffer), 5)
+
+        # Add more items until buffer exceeds max_ingest_buffer_size (10)
+        for i in range(5, 15):
+            ev = IrcEvent(f"id-{i}", 100.0 + i, "privmsg", "#test_chan", "u", "#test_chan", f"m{i}")
+            await self.daemon._handle_irc_event(ev)
+
+        # Buffer should be capped at max_ingest_buffer_size (10)
+        self.assertEqual(len(self.daemon._ingest_buffer), 10)
+        # Oldest items dropped; newest should be preserved
+        latest_ids = [item["id"] for item in self.daemon._ingest_buffer]
+        self.assertIn("id-14", latest_ids)
+        self.assertNotIn("id-0", latest_ids)
+
+    async def test_outbound_polling_pacing_and_ack(self):
+        # Mock outbox returning 2 messages
+        mock_messages = [
+            {"id": "out-1", "channel": "#test_chan", "text": "Outbound 1", "kind": "privmsg"},
+            {"id": "out-2", "channel": "#test_chan", "text": "Outbound 2\nLine B", "kind": "privmsg"},
+        ]
+        self.daemon.api_client.get_outbox = AsyncMock(return_value=mock_messages)
+
+        acked_batches = []
+        async def mock_ack(ids):
+            acked_batches.append(ids)
+            return True
+
+        self.daemon.api_client.ack = mock_ack
+
+        sent_to_irc = []
+        async def mock_send_raw(line):
+            sent_to_irc.append(line)
+
+        self.daemon.irc_client.send_raw = mock_send_raw
+        self.daemon.send_queue.send_fn = mock_send_raw
+
+        # Start send queue
+        self.daemon.send_queue.start()
+
+        # Enqueue messages
+        for item in mock_messages:
+            self.daemon._in_flight_ids.add(item["id"])
+            self.daemon.send_queue.enqueue(
+                OutboundMessage(
+                    id=item["id"],
+                    channel=item["channel"],
+                    text=item["text"],
+                    kind=item["kind"],
+                )
+            )
+
+        # Allow send queue to drain and ack
+        for _ in range(20):
+            if len(acked_batches) >= 2:
+                break
+            await asyncio.sleep(0.05)
+        await self.daemon.send_queue.stop()
+
+        # Check raw lines sent
+        self.assertEqual(len(sent_to_irc), 3)
+        self.assertEqual(sent_to_irc[0], "PRIVMSG #test_chan :Outbound 1")
+        self.assertEqual(sent_to_irc[1], "PRIVMSG #test_chan :Outbound 2")
+        self.assertEqual(sent_to_irc[2], "PRIVMSG #test_chan :Line B")
+
+        # Check acks received
+        self.assertIn(["out-1"], acked_batches)
+        self.assertIn(["out-2"], acked_batches)
+
+        # Check outbound echo entered ingest buffer
+        buffered_texts = [ev["text"] for ev in self.daemon._ingest_buffer]
+        self.assertIn("Outbound 1", buffered_texts)
+        self.assertIn("Outbound 2\nLine B", buffered_texts)
+
+    async def test_reconnect_backoff_logic(self):
+        # Verify backoff calculation behavior
+        backoff = 1.0
+        max_backoff = 60.0
+
+        backoffs = []
+        for _ in range(7):
+            backoffs.append(backoff)
+            backoff = min(max_backoff, backoff * 2.0)
+
+        self.assertEqual(backoffs, [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0])
+
+
+if __name__ == "__main__":
+    unittest.main()

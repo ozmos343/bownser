@@ -1,0 +1,316 @@
+"""
+Main Bouncer Daemon Orchestrator.
+Coordinates IRC client, inbound ingest buffer with retry & capping,
+outbound queue polling with idle backoff, send rate pacing, and cold archival.
+"""
+
+import asyncio
+from collections import deque
+import logging
+import random
+import time
+from typing import Any, Dict, List, Optional, Set
+
+from .archiver import DriveArchiver, NdjsonLogger
+from .config import BouncerConfig
+from .http_client import BouncerApiClient
+from .irc import IrcClient, IrcEvent
+from .send_queue import OutboundMessage, SendQueue
+
+logger = logging.getLogger("bouncer.daemon")
+
+
+class BouncerDaemon:
+    def __init__(self, config: BouncerConfig):
+        self.config = config
+        self._running = False
+        self._shutdown_event = asyncio.Event()
+
+        # HTTP API client
+        self.api_client = BouncerApiClient(
+            api_base=self.config.bouncer_api_base,
+            api_token=self.config.bouncer_api_token,
+        )
+
+        # Local NDJSON logger
+        self.ndjson_logger = NdjsonLogger(log_dir=self.config.log_dir)
+
+        # Drive Archiver (optional)
+        self.drive_archiver: Optional[DriveArchiver] = None
+        if self.config.archive_to_drive:
+            self.drive_archiver = DriveArchiver(
+                log_dir=self.config.log_dir,
+                flush_interval_sec=self.config.archive_flush_interval_sec,
+                drive_folder_id=self.config.drive_folder_id,
+                service_account_key=self.config.google_service_account_key,
+            )
+
+        # Inbound buffering (bounded deque drops oldest when full)
+        self._ingest_buffer: deque[Dict[str, Any]] = deque(
+            maxlen=self.config.max_ingest_buffer_size
+        )
+        self._ingest_lock = asyncio.Lock()
+
+        # Outbound tracking to prevent duplicates while in flight
+        self._in_flight_ids: Set[str] = set()
+
+        # IRC Client
+        self.irc_client = IrcClient(
+            server=self.config.irc_server,
+            port=self.config.irc_port,
+            tls=self.config.irc_tls,
+            nick=self.config.irc_nick,
+            user=self.config.irc_user,
+            realname=self.config.irc_realname,
+            channels=self.config.irc_channels,
+            sasl_user=self.config.irc_sasl_user,
+            sasl_pass=self.config.irc_sasl_pass,
+            on_event=self._handle_irc_event,
+        )
+
+        # Rate-limited send queue
+        self.send_queue = SendQueue(
+            send_fn=self.irc_client.send_raw,
+            delay_ms=self.config.irc_send_delay_ms,
+            on_ack=self._handle_ack,
+            on_echo=self._handle_outbound_echo,
+        )
+
+        # Background tasks
+        self._tasks: List[asyncio.Task] = []
+
+    async def _handle_irc_event(self, event: IrcEvent):
+        """Called whenever the IRC client parses an event."""
+        event_dict = event.to_dict()
+
+        # 1. Non-blocking disk NDJSON append
+        await self.ndjson_logger.log_event(event_dict)
+
+        # 2. Add to bounded inbound ingest buffer
+        async with self._ingest_lock:
+            if len(self._ingest_buffer) == self._ingest_buffer.maxlen:
+                logger.warning(
+                    "Ingest buffer reached max capacity (%d); oldest event dropped",
+                    self.config.max_ingest_buffer_size,
+                )
+            self._ingest_buffer.append(event_dict)
+
+    async def _handle_outbound_echo(self, msg: OutboundMessage, line: str):
+        """Echo sent outbound lines into local logger and ingest stream."""
+        # Synthesize echo event
+        now = time.time()
+        echo_type = "action" if msg.kind == "action" else "privmsg"
+        echo_event = {
+            "id": f"echo-{msg.id}-{int(now * 1000)}",
+            "ts": now,
+            "type": echo_type,
+            "channel": msg.channel,
+            "nick": self.config.irc_nick,
+            "target": msg.channel,
+            "text": msg.text,
+            "echo": True,
+        }
+        await self.ndjson_logger.log_event(echo_event)
+        async with self._ingest_lock:
+            self._ingest_buffer.append(echo_event)
+
+    async def _handle_ack(self, ids: List[str]):
+        """Acknowledge sent messages to Vercel API and clear in-flight tracking."""
+        if not ids:
+            return
+        logger.debug("Acknowledging message IDs: %s", ids)
+        success = await self.api_client.ack(ids)
+        for mid in ids:
+            self._in_flight_ids.discard(mid)
+        if not success:
+            logger.warning("Ack failed for ids %s; will not block client", ids)
+
+    async def _ingest_flush_loop(self):
+        """Periodically flush inbound buffer to POST /ingest."""
+        flush_interval = max(0.05, self.config.ingest_flush_ms / 1000.0)
+        while self._running:
+            try:
+                await asyncio.sleep(flush_interval)
+                await self.flush_ingest_buffer()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.error("Error in ingest flush loop: %s", exc)
+
+    async def flush_ingest_buffer(self):
+        """Flush available events in buffer to API with bounded retry."""
+        batch: List[Dict[str, Any]] = []
+        async with self._ingest_lock:
+            if not self._ingest_buffer:
+                return
+            # Extract up to 200 events at a time
+            while self._ingest_buffer and len(batch) < 200:
+                batch.append(self._ingest_buffer.popleft())
+
+        if not batch:
+            return
+
+        success = await self.api_client.ingest(batch)
+        if not success:
+            # Re-queue failed batch at front of deque (up to maxlen)
+            async with self._ingest_lock:
+                for item in reversed(batch):
+                    self._ingest_buffer.appendleft(item)
+            logger.warning(
+                "Ingest batch failed (%d events). Re-queued; buffer size now %d",
+                len(batch),
+                len(self._ingest_buffer),
+            )
+
+    async def _outbox_poll_loop(self):
+        """
+        Poll GET /outbox on a timer with adaptive idle backoff.
+        Base: OUTBOX_POLL_MS (e.g. 1500ms) -> Max: 3000ms when idle.
+        """
+        base_delay = max(0.2, self.config.outbox_poll_ms / 1000.0)
+        max_delay = max(base_delay, 3.0)
+        current_delay = base_delay
+
+        while self._running:
+            try:
+                await asyncio.sleep(current_delay)
+
+                # Skip polling if IRC socket is not ready to send
+                if not self.irc_client.is_connected:
+                    continue
+
+                items = await self.api_client.get_outbox()
+                if items:
+                    current_delay = base_delay  # Reset delay when active
+                    new_msgs: List[OutboundMessage] = []
+                    for item in items:
+                        mid = str(item.get("id", ""))
+                        if not mid or mid in self._in_flight_ids:
+                            continue
+
+                        self._in_flight_ids.add(mid)
+                        new_msgs.append(
+                            OutboundMessage(
+                                id=mid,
+                                channel=item.get("channel", ""),
+                                text=item.get("text", ""),
+                                kind=item.get("kind", "privmsg"),
+                                ts=item.get("ts"),
+                                extra=item,
+                            )
+                        )
+
+                    if new_msgs:
+                        logger.info("Enqueued %d messages from outbox", len(new_msgs))
+                        self.send_queue.enqueue_many(new_msgs)
+                else:
+                    # Adaptive idle backoff: gradually increment up to max_delay
+                    current_delay = min(max_delay, current_delay + 0.3)
+
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.error("Error in outbox poll loop: %s", exc)
+                current_delay = max_delay
+
+    async def _irc_supervisor_loop(self):
+        """
+        Maintains persistent IRC connection with exponential backoff + jitter.
+        """
+        backoff = 1.0
+        max_backoff = 60.0
+
+        while self._running:
+            start_time = time.monotonic()
+            try:
+                logger.info(
+                    "Connecting to IRC %s:%d...",
+                    self.config.irc_server,
+                    self.config.irc_port,
+                )
+                await self.irc_client.connect()
+                # Run read loop until socket disconnects
+                await self.irc_client.run_read_loop()
+
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.error("IRC connection failure: %s", exc)
+
+            if not self._running:
+                break
+
+            # If connection stayed alive for over 30s, reset backoff
+            uptime = time.monotonic() - start_time
+            if uptime > 30:
+                backoff = 1.0
+
+            # Calculate exponential backoff with jitter
+            jitter = random.uniform(0.1, 1.0)
+            wait_time = min(max_backoff, backoff + jitter)
+            logger.info("Reconnecting to IRC in %.2f seconds...", wait_time)
+            backoff = min(max_backoff, backoff * 2.0)
+
+            try:
+                await asyncio.sleep(wait_time)
+            except asyncio.CancelledError:
+                break
+
+    async def start(self):
+        """Start all daemon services."""
+        logger.info("Starting IRC Bouncer Daemon...")
+        self._running = True
+
+        # Start rate-limited outbound send queue
+        self.send_queue.start()
+
+        # Start Drive archiver if configured
+        if self.drive_archiver:
+            self.drive_archiver.start()
+
+        # Start background workers
+        self._tasks.append(asyncio.create_task(self._irc_supervisor_loop()))
+        self._tasks.append(asyncio.create_task(self._ingest_flush_loop()))
+        self._tasks.append(asyncio.create_task(self._outbox_poll_loop()))
+
+        logger.info("All daemon tasks started. Running.")
+
+    async def stop(self):
+        """Gracefully shut down daemon."""
+        if not self._running:
+            return
+
+        logger.info("Graceful shutdown initiated...")
+        self._running = False
+        self._shutdown_event.set()
+
+        # Cancel background tasks
+        for task in self._tasks:
+            if not task.done():
+                task.cancel()
+
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
+
+        # Stop send queue
+        await self.send_queue.stop()
+
+        # Final flush of pending inbound events
+        logger.info("Performing final flush of inbound events...")
+        try:
+            await self.flush_ingest_buffer()
+        except Exception as exc:
+            logger.warning("Error during final ingest flush: %s", exc)
+
+        # Stop Drive archiver
+        if self.drive_archiver:
+            await self.drive_archiver.stop()
+
+        # Disconnect IRC
+        await self.irc_client.disconnect()
+        logger.info("IRC Bouncer Daemon stopped cleanly.")
+
+    async def run_forever(self):
+        """Run until stop() is called or shutdown event is set."""
+        await self.start()
+        await self._shutdown_event.wait()

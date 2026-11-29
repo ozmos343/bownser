@@ -1,0 +1,6 @@
+# irc-bouncer dependencies
+# Core daemon runs with 100% Python 3.11+ standard library (zero external dependencies).
+#
+# Optional: Only needed if ARCHIVE_TO_DRIVE=true and uploading directly via Google Client SDK:
+# google-api-python-client>=2.0.0
+# google-auth>=2.0.0

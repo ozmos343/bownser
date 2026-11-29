@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "irc-bouncer"
+version = "1.0.0"
+description = "Standalone resilient IRC bouncer daemon for serverless sync"
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [
+    { name = "Project Maintainers" }
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Operating System :: OS Independent",
+    "Topic :: Communications :: Chat :: Internet Relay Chat",
+]
+dependencies = []
+
+[project.optional-dependencies]
+drive = [
+    "google-api-python-client>=2.0.0",
+    "google-auth>=2.0.0",
+]
+
+[project.scripts]
+irc-bouncer = "main:main"
