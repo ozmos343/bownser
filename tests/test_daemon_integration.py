@@ -26,6 +26,7 @@ class TestDaemonIntegration(unittest.IsolatedAsyncioTestCase):
             outbox_poll_ms=50,
             max_ingest_buffer_size=10,  # small buffer for testing bounds
             irc_send_delay_ms=20,
+            burst_detection_enabled=False,
             log_dir=self.test_dir,
         )
         self.daemon = BouncerDaemon(self.config)
@@ -148,6 +149,43 @@ class TestDaemonIntegration(unittest.IsolatedAsyncioTestCase):
         buffered_texts = [ev["text"] for ev in self.daemon._ingest_buffer]
         self.assertIn("Outbound 1", buffered_texts)
         self.assertIn("Outbound 2\nLine B", buffered_texts)
+
+    async def test_art_burst_reduction_integration(self):
+        # Enable burst detection with fast 50ms window
+        self.daemon.burst_manager.enabled = True
+        self.daemon.burst_manager.window_sec = 0.05
+
+        ingested_batches = []
+        async def mock_ingest(events):
+            ingested_batches.append(events)
+            return True
+
+        self.daemon.api_client.ingest = mock_ingest
+
+        # Fire 4 lines of ANSI block art
+        art_lines = [
+            "██████╗  ██████╗ ",
+            "██╔══██╗██╔═══██╗",
+            "██████╔╝██║   ██║",
+            "██╔══██╗╚██████╔╝",
+        ]
+        for i, line in enumerate(art_lines):
+            ev = IrcEvent(f"art-{i}", 100.0 + i, "privmsg", "#test_chan", "ascii_artist", "#test_chan", line)
+            await self.daemon._handle_irc_event(ev)
+
+        # Wait for burst window to seal
+        await asyncio.sleep(0.1)
+
+        # Buffer should contain exactly 1 summarized event!
+        self.assertEqual(len(self.daemon._ingest_buffer), 1)
+        summary = self.daemon._ingest_buffer[0]
+        self.assertIn("ansi art block: 4 lines from ascii_artist", summary["text"])
+
+        # Flush to ingest
+        await self.daemon.flush_ingest_buffer()
+        self.assertEqual(len(ingested_batches), 1)
+        self.assertEqual(len(ingested_batches[0]), 1)
+        self.assertIn("ansi art block", ingested_batches[0][0]["text"])
 
     async def test_reconnect_backoff_logic(self):
         # Verify backoff calculation behavior

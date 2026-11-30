@@ -12,6 +12,7 @@ import time
 from typing import Any, Dict, List, Optional, Set
 
 from .archiver import DriveArchiver, NdjsonLogger
+from .burst import BurstManager
 from .config import BouncerConfig
 from .http_client import BouncerApiClient
 from .irc import IrcClient, IrcEvent
@@ -76,24 +77,39 @@ class BouncerDaemon:
             on_echo=self._handle_outbound_echo,
         )
 
+        # Burst detection & ANSI art reducer
+        self.burst_manager = BurstManager(
+            emit_fn=self._append_to_ingest_buffer,
+            window_sec=self.config.burst_window_sec,
+            enabled=self.config.burst_detection_enabled,
+            max_burst_size=self.config.burst_max_size,
+        )
+
         # Background tasks
         self._tasks: List[asyncio.Task] = []
+
+    async def _append_to_ingest_buffer(self, events: List[Dict[str, Any]]):
+        """Append evaluated events to inbound buffer under lock."""
+        if not events:
+            return
+        async with self._ingest_lock:
+            for ev in events:
+                if len(self._ingest_buffer) == self._ingest_buffer.maxlen:
+                    logger.warning(
+                        "Ingest buffer reached max capacity (%d); oldest event dropped",
+                        self.config.max_ingest_buffer_size,
+                    )
+                self._ingest_buffer.append(ev)
 
     async def _handle_irc_event(self, event: IrcEvent):
         """Called whenever the IRC client parses an event."""
         event_dict = event.to_dict()
 
-        # 1. Non-blocking disk NDJSON append
+        # 1. Non-blocking disk NDJSON append (raw line always preserved in cold log)
         await self.ndjson_logger.log_event(event_dict)
 
-        # 2. Add to bounded inbound ingest buffer
-        async with self._ingest_lock:
-            if len(self._ingest_buffer) == self._ingest_buffer.maxlen:
-                logger.warning(
-                    "Ingest buffer reached max capacity (%d); oldest event dropped",
-                    self.config.max_ingest_buffer_size,
-                )
-            self._ingest_buffer.append(event_dict)
+        # 2. Route through burst detector & ANSI art reducer before API ingestion
+        await self.burst_manager.ingest_event(event_dict)
 
     async def _handle_outbound_echo(self, msg: OutboundMessage, line: str):
         """Echo sent outbound lines into local logger and ingest stream."""
@@ -294,6 +310,9 @@ class BouncerDaemon:
 
         # Stop send queue
         await self.send_queue.stop()
+
+        # Flush any active burst buffers into the ingest buffer
+        await self.burst_manager.flush_all()
 
         # Final flush of pending inbound events
         logger.info("Performing final flush of inbound events...")

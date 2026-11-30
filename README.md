@@ -50,8 +50,10 @@ backed by Vercel KV / Upstash Redis. See `web/README.md` for the setup
    - PING/PONG keepalive handling and channel auto-join on reconnect.
    - Exponential backoff with random jitter (`1s` -> `2s` -> `4s` ... up to `60s`), resetting after 30 seconds of stable uptime.
 
-2. **Inbound Buffering & Ingest (`POST /ingest`):**
+2. **Inbound Buffering, Burst Detection & Ingest (`POST /ingest`):**
    - Captures `PRIVMSG`, `NOTICE`, `JOIN`, `PART`, `QUIT`, `NICK`, `TOPIC` (and RPL_TOPIC `332`), and `MODE` events.
+   - **Burst Detection & ANSI Art Collapsing**: Buffers rapid consecutive messages from a user within a configurable window (`BURST_WINDOW_SEC=1.5`). Detects Unicode block art (`[\u2500-\u259F\u25A0-\u25FF]`), dense mIRC color floods, repeated divider lines, and low-alpha ASCII art figures, collapsing the entire flood into a single summary line (`[ansi art block: N lines from user]`) before ingestion.
+   - Raw full events remain preserved in local daily NDJSON cold storage while keeping Vercel KV and the web UI clean.
    - Formats structured payloads `{ id, ts, type, channel, nick, target, text }`.
    - Batches events every `INGEST_FLUSH_MS` (default `300ms`).
    - Bounded in-memory retry buffer (capped at `MAX_INGEST_BUFFER_SIZE=5000` events) prevents memory exhaustion and drops oldest items only under sustained API outages without crashing the IRC socket.
@@ -95,6 +97,9 @@ Settings can be specified via environment variables or a `.env` file in the work
 | `MAX_HISTORY_PER_CHAN` | `500` | Ingest history ceiling per channel |
 | `MAX_INGEST_BUFFER_SIZE`| `5000` | Hard cap on in-memory retry buffer |
 | `IRC_SEND_DELAY_MS` | `700` | Minimum delay between outbound IRC lines |
+| `BURST_DETECTION_ENABLED` | `true` | Enable burst buffering and ANSI art detection |
+| `BURST_WINDOW_SEC` | `1.5` | Inactivity window (seconds) to seal and classify a burst |
+| `BURST_MAX_SIZE` | `100` | Maximum messages in a single burst before auto-flushing |
 | `ARCHIVE_TO_DRIVE` | `false` | Enable Google Drive cold archival |
 | `ARCHIVE_FLUSH_INTERVAL_SEC` | `3600` | Cold archival flush interval |
 | `LOG_DIR` | `logs` | Directory for local daily NDJSON files |
