@@ -5,6 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>hardchats — irc</title>
 <link rel="stylesheet" href="/hardchats/style.css">
+<link rel="manifest" href="/hardchats/manifest.webmanifest">
+<meta name="theme-color" content="#050505">
+<link rel="apple-touch-icon" href="/hardchats/icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="hardchats">
 </head>
 <body>
 <div class="scanlines" aria-hidden="true"></div>
@@ -19,6 +25,7 @@
     <div class="top-right">
       <span id="statusPill" class="pill offline" title="daemon heartbeat">● offline</span>
       <span id="statusMeta" class="meta"></span>
+      <button id="pushBtn" class="ghost" type="button" hidden>enable notifications</button>
       <button id="logoutBtn" class="ghost" type="button" hidden>log out</button>
     </div>
   </header>
@@ -53,6 +60,8 @@
         <button type="submit">send</button>
       </form>
       <p class="foot">polling every ~1.75s while this tab is visible, every 10s when hidden. history is the last 500 messages per channel.</p>
+      <p id="pushStatus" class="foot push-status" hidden></p>
+      <p class="foot"><button id="pushTestBtn" class="ghost" type="button" hidden>send a test notification</button></p>
     </section>
   </main>
 

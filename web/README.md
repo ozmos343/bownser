@@ -78,8 +78,7 @@ all `/api/bouncer/*` routes return `{ ok: true, ... }` or
 `{ ok: false, error: "..." }`. unauthenticated requests get `401`.
 validation failures get `400`. kv down gets `503` (not configured)
 or `502` (unreachable). message text is capped at 500 chars,
-channels must match `#[A-Za-z0-9_-…]{1,50}`, ingest takes at most
-100 events per call, history is trimmed to the last 500 per channel.
+channels must match `#[A-Za-z0-9_-…]{1,50}`, ingest takes at most 200 events per call, history is trimmed to the last 500 per channel.
 
 ### POST /api/bouncer/auth — ui login
 ```sh
@@ -99,7 +98,9 @@ curl -s -X POST https://casuconsulto.click/api/bouncer/ingest \
 ```
 event `type`: `message | action | join | part | quit | notice | system`.
 `status.ts` is the heartbeat the ui's online pill reads: fresh within
-60s = online, within 5min = stale, older = offline.
+60s = online, within 5min = stale, older = offline. every successful
+`ingest` refreshes that timestamp even without a `status` object, so
+the pill stays truthful while the daemon is posting traffic.
 
 ### GET /api/bouncer/messages — ui session
 ```sh

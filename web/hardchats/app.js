@@ -14,6 +14,7 @@ const channelList = $('channelList'), logEl = $('log'), emptyState = $('emptySta
 const composer = $('composer'), msgInput = $('msgInput'), chanLabel = $('chanLabel');
 const joinForm = $('joinForm'), joinInput = $('joinInput');
 const statusPill = $('statusPill'), statusMeta = $('statusMeta'), logoutBtn = $('logoutBtn');
+const pushBtn = $('pushBtn'), pushTestBtn = $('pushTestBtn'), pushStatus = $('pushStatus');
 
 let channels = [];
 let current = null;          // current channel name
@@ -144,6 +145,9 @@ function showLogin() {
   loginView.hidden = false;
   appView.hidden = true;
   logoutBtn.hidden = true;
+  pushBtn.hidden = true;
+  pushTestBtn.hidden = true;
+  pushStatus.hidden = true;
   stopPolling();
   passcodeInput.focus();
 }
@@ -154,6 +158,7 @@ function showApp() {
   appView.hidden = false;
   logoutBtn.hidden = false;
   msgInput.focus();
+  initPush();
 }
 
 async function bootstrap() {
@@ -281,6 +286,179 @@ loginForm.addEventListener('submit', async (e) => {
 logoutBtn.addEventListener('click', async () => {
   await api('/auth', { method: 'DELETE' });
   showLogin();
+});
+
+// ------------------------------------------------------------ web push ---
+// web push (not the in-page Notification api — that one dies with the tab).
+// the service worker lives at /hardchats/sw.js, scope /hardchats/; the
+// server side is /api/bouncer/push/*, VAPID, subscriptions in the same kv.
+// iphone: this only delivers in the background from the home-screen app
+// (safari -> share -> add to home screen, ios 16.4+), never from a plain
+// safari tab — the status line says so when that's where you are.
+
+const pushSupported = ('serviceWorker' in navigator) && ('PushManager' in window);
+const isIos = /iPhone|iPad|iPod/.test(navigator.userAgent || '');
+const isStandalone = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+
+let pushReg = null;
+let pushInitDone = false;
+
+if ('serviceWorker' in navigator) {
+  // register on page load, login or not — the worker has to exist before
+  // the app can subscribe, and registration is harmless unauthenticated.
+  navigator.serviceWorker.register('/hardchats/sw.js').catch(() => { /* push just stays off */ });
+}
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const raw = atob(base64);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+
+function openPushDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('hardchats', 1);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function readLastPush() {
+  try {
+    const db = await openPushDb();
+    const rows = await new Promise((resolve, reject) => {
+      const tx = db.transaction('pushlog', 'readonly');
+      const req = tx.objectStore('pushlog').getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    });
+    if (!rows.length) return null;
+    return rows.reduce((a, b) => (a.ts > b.ts ? a : b));
+  } catch {
+    return null;
+  }
+}
+
+async function refreshPushUi() {
+  if (!pushSupported) {
+    pushBtn.hidden = true;
+    pushTestBtn.hidden = true;
+    pushStatus.hidden = false;
+    pushStatus.textContent = isIos
+      ? 'push: this browser can’t do web push — on iphone, open hardchats from the home-screen app (safari → share → add to home screen, ios 16.4+).'
+      : 'push: this browser doesn’t support web push.';
+    return;
+  }
+  pushStatus.hidden = false;
+  try {
+    pushReg = pushReg || await navigator.serviceWorker.getRegistration('/hardchats/');
+    if (!pushReg) { pushBtn.hidden = true; pushTestBtn.hidden = true; pushStatus.textContent = 'push: service worker isn’t registered yet — reload once.'; return; }
+    const sub = await pushReg.pushManager.getSubscription();
+    const last = await readLastPush();
+    const lastBit = last ? ` · last push ${fmtTime(last.ts)}` : ' · no pushes received yet';
+    if (Notification.permission === 'denied') {
+      pushBtn.hidden = false;
+      pushBtn.disabled = true;
+      pushBtn.textContent = 'notifications blocked';
+      pushTestBtn.hidden = true;
+      pushStatus.textContent = 'push: blocked — allow notifications for this site in the browser / system settings, then reload.';
+      return;
+    }
+    pushBtn.disabled = false;
+    if (sub) {
+      pushBtn.hidden = false;
+      pushBtn.textContent = 'notifications on ✓';
+      pushTestBtn.hidden = false;
+      pushStatus.textContent = 'push: on — every chat message notifies this device.' + lastBit;
+    } else {
+      pushBtn.hidden = false;
+      pushBtn.textContent = 'enable notifications';
+      pushTestBtn.hidden = true;
+      pushStatus.textContent = (isIos && !isStandalone)
+        ? 'push: off — on iphone, open hardchats from the home-screen icon to subscribe (a safari tab can’t receive pushes in the background).'
+        : 'push: off — every chat message will notify this device once enabled.' + lastBit;
+    }
+  } catch {
+    pushBtn.hidden = true;
+    pushTestBtn.hidden = true;
+    pushStatus.textContent = 'push: couldn’t check the subscription — reload and try again.';
+  }
+}
+
+async function initPush() {
+  if (pushInitDone) { refreshPushUi(); return; }
+  pushInitDone = true;
+  await refreshPushUi();
+}
+
+pushBtn.addEventListener('click', async () => {
+  if (!pushSupported || pushBtn.disabled) return;
+  pushBtn.disabled = true;
+  try {
+    pushReg = pushReg || await navigator.serviceWorker.getRegistration('/hardchats/');
+    if (!pushReg) throw new Error('no service worker registration');
+    const existing = await pushReg.pushManager.getSubscription();
+    if (existing) {
+      // turn off: unsubscribe locally, then remove the server copy.
+      const endpoint = existing.endpoint;
+      await existing.unsubscribe();
+      await api('/push/unsubscribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ endpoint }),
+      });
+    } else {
+      const perm = await Notification.requestPermission();
+      if (perm !== 'granted') { await refreshPushUi(); return; }
+      const { res, data } = await api('/push/config');
+      if (!res.ok || !data || !data.vapidPublicKey) throw new Error('push not configured on the server');
+      const sub = await pushReg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(data.vapidPublicKey),
+      });
+      const saved = await api('/push/subscribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(sub.toJSON()),
+      });
+      if (!saved.res.ok) {
+        await sub.unsubscribe();
+        throw new Error('server rejected the subscription');
+      }
+    }
+  } catch (e) {
+    pushStatus.hidden = false;
+    pushStatus.textContent = 'push: couldn’t change the subscription (' + (e && e.message ? e.message : 'unknown error') + ').';
+  } finally {
+    pushBtn.disabled = false;
+    await refreshPushUi();
+  }
+});
+
+pushTestBtn.addEventListener('click', async () => {
+  pushTestBtn.disabled = true;
+  try {
+    const { res, data } = await api('/push/test', { method: 'POST' });
+    if (!res.ok || !data || !data.ok) throw new Error(data && data.error ? data.error : `http ${res.status}`);
+    const accepted = (data.results || []).filter((r) => r.ok).map((r) => `${r.host} ${r.status}`).join(', ');
+    pushStatus.textContent = data.sent
+      ? `push: test sent — accepted by ${accepted || data.sent + ' push service(s)'}. it should arrive in a moment.`
+      : 'push: test sent, but no push service accepted it — check the subscription and try again.';
+    setTimeout(refreshPushUi, 8000); // the receipt lands in indexeddb; re-read it
+  } catch (e) {
+    pushStatus.textContent = 'push: test failed (' + (e && e.message ? e.message : 'unknown error') + ').';
+  } finally {
+    pushTestBtn.disabled = false;
+  }
+});
+
+document.addEventListener('visibilitychange', () => {
+  // the service worker logs each received push to indexeddb; re-read it
+  // when the tab comes back so the status line stays honest.
+  if (!document.hidden && authed) refreshPushUi();
 });
 
 bootstrap();

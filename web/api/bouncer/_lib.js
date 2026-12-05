@@ -17,7 +17,7 @@ const crypto = require('crypto');
 
 const MAX_HISTORY = 500;          // messages kept per channel
 const MAX_TEXT = 500;             // chars per message
-const MAX_EVENTS_PER_INGEST = 100;
+const MAX_EVENTS_PER_INGEST = 200;
 const MAX_BODY_BYTES = 256 * 1024;
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24h
 const ONLINE_MS = 60 * 1000;      // heartbeat fresher than this = online

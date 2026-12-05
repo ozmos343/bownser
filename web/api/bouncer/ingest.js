@@ -5,8 +5,14 @@
 // channels are added to the bouncer:channels set, and status (when given)
 // refreshes bouncer:status, which is what the ui uses for the online pill.
 // no persistent socket: the daemon is a plain https client that posts here.
+// push: accepted chat messages (inbound message/action/notice only — not
+// join/part/quit/system, not the daemon's echo of your own sends) are
+// fanned out to stored web-push subscriptions before the response, best
+// effort: a push failure never fails the ingest, and the push counts ride
+// along in the response so the daemon log shows they went out.
 
 const lib = require('./_lib');
+const push = require('./_push');
 
 module.exports = async (req, res) => {
   if (req.method !== 'POST') {
@@ -42,21 +48,44 @@ module.exports = async (req, res) => {
     commands.push(['RPUSH', lib.channelKey(channel), ...msgs.map((m) => JSON.stringify(m))]);
     commands.push(['LTRIM', lib.channelKey(channel), -lib.MAX_HISTORY, -1]);
   }
-  if (body.status && typeof body.status === 'object') {
-    const status = {
-      nick: typeof body.status.nick === 'string' ? body.status.nick.slice(0, 32) : null,
-      server: typeof body.status.server === 'string' ? body.status.server.slice(0, 128) : null,
-      ts: lib.normalizeTs(body.status.ts),
-    };
-    commands.push(['SET', 'bouncer:status', JSON.stringify(status)]);
-  }
-  if (!commands.length) return lib.sendJson(res, 200, { ok: true, accepted: 0, rejected });
-
   try {
-    await lib.kvPipeline(commands);
+    if (commands.length) await lib.kvPipeline(commands);
   } catch (e) {
     return lib.sendError(res, e.status || 502, 'kv unavailable');
   }
+
+  // heartbeat: ANY successful ingest proves the daemon is alive, so the
+  // status timestamp refreshes on every call — not only when the daemon
+  // sends an explicit status object. nick/server are kept from the last
+  // explicit status when the call doesn't carry new ones. (nov 29: the
+  // daemon drained buffered events after an outage but sent no status,
+  // so the pill stayed offline while traffic was flowing.)
+  try {
+    const storedRaw = await lib.kv('GET', 'bouncer:status');
+    let stored = null;
+    try { stored = storedRaw ? JSON.parse(storedRaw) : null; } catch { stored = null; }
+    const provided = body.status && typeof body.status === 'object' ? body.status : null;
+    const status = {
+      nick: provided && typeof provided.nick === 'string' ? provided.nick.slice(0, 32)
+        : (stored && stored.nick) || null,
+      server: provided && typeof provided.server === 'string' ? provided.server.slice(0, 128)
+        : (stored && stored.server) || null,
+      ts: provided && provided.ts !== undefined ? lib.normalizeTs(provided.ts) : Date.now(),
+    };
+    await lib.kv('SET', 'bouncer:status', JSON.stringify(status));
+  } catch (e) { /* heartbeat is best-effort; the ingest itself already landed */ }
+
   const accepted = [...byChannel.values()].reduce((n, msgs) => n + msgs.length, 0);
-  return lib.sendJson(res, 200, { ok: true, accepted, rejected, channels: [...byChannel.keys()] });
+  // web push fan-out, best-effort and never fatal to the ingest.
+  let pushResult = { sent: 0, gone: 0, errors: 0, subs: 0 };
+  try {
+    const pushable = [...byChannel.values()].flat().filter((m) =>
+      (m.type === 'message' || m.type === 'action' || m.type === 'notice') &&
+      m.direction === 'in'
+    );
+    pushResult = await push.fanOut(pushable);
+  } catch {
+    pushResult = { sent: 0, gone: 0, errors: 1, subs: 0 };
+  }
+  return lib.sendJson(res, 200, { ok: true, accepted, rejected, channels: [...byChannel.keys()], push: pushResult });
 };
