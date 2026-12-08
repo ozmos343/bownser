@@ -56,13 +56,22 @@
       <div id="emptyState" class="empty">no messages yet — the daemon posts here as they arrive.</div>
       <form id="composer" class="composer">
         <span id="chanLabel" class="chan-label">#—</span>
-        <input id="msgInput" type="text" placeholder="message…  /me does a thing · /join #chan" autocomplete="off" maxlength="500">
+        <textarea id="msgInput" rows="1" placeholder="message…  /me does a thing · /join #chan" autocomplete="off" maxlength="10000"></textarea>
         <button type="submit">send</button>
       </form>
-      <p class="foot">polling every ~1.75s while this tab is visible, every 10s when hidden. history is the last 500 messages per channel.</p>
+      <p class="foot">enter sends · shift+enter adds a line — a multiline message goes out as one message per line. polling every ~1.75s while this tab is visible, every 10s when hidden. history is the last 500 messages per channel.</p>
       <p id="pushStatus" class="foot push-status" hidden></p>
       <p class="foot"><button id="pushTestBtn" class="ghost" type="button" hidden>send a test notification</button></p>
     </section>
+
+    <aside class="users" id="usersPanel">
+      <div class="users-head">
+        <button id="usersToggle" class="users-toggle" type="button" aria-expanded="true">users <span id="userCount"></span></button>
+        <span id="userMeta" class="meta"></span>
+      </div>
+      <ul id="userList" class="user-list"></ul>
+      <p id="userEmpty" class="user-empty">no user list yet — waiting for the daemon.</p>
+    </aside>
   </main>
 
 </div>

@@ -16,7 +16,12 @@ HERE="$(cd "$(dirname "$0")/.." && pwd)"
 HUB="$HOME/workspace/vercel-apps/projects-hub"
 [ -d "$HUB" ] || { echo "hub source not found at $HUB"; exit 1; }
 mkdir -p "$HUB/hardchats" "$HUB/api/bouncer"
-cp "$HERE/hardchats/index.html" "$HERE/hardchats/app.js" "$HERE/hardchats/style.css" "$HUB/hardchats/"
+# the whole hardchats dir, not a named file list: the old list (index +
+# app + style only) silently left sw.js / manifest / icons stale in the
+# hub after they changed in bownser. same for the api: the push/ subdir
+# rides along too.
+cp "$HERE/hardchats/"* "$HUB/hardchats/"
 cp "$HERE/api/bouncer/"*.js "$HUB/api/bouncer/"
+[ -d "$HERE/api/bouncer/push" ] && mkdir -p "$HUB/api/bouncer/push" && cp "$HERE/api/bouncer/push/"*.js "$HUB/api/bouncer/push/"
 echo "copied hardchats/ + api/bouncer/ into $HUB"
 ls "$HUB/hardchats" "$HUB/api/bouncer"

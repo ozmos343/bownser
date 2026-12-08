@@ -27,6 +27,7 @@ web/
   api/bouncer/auth.js     POST /api/bouncer/auth        (ui login, sets cookie)
   api/bouncer/ingest.js   POST /api/bouncer/ingest      (daemon bearer)
   api/bouncer/messages.js GET  /api/bouncer/messages    (ui session)
+  api/bouncer/users.js    GET  /api/bouncer/users       (ui session)
   api/bouncer/send.js     POST /api/bouncer/send        (ui session)
   api/bouncer/outbox.js   GET  /api/bouncer/outbox      (daemon bearer)
   api/bouncer/ack.js      POST /api/bouncer/ack         (daemon bearer)
@@ -96,11 +97,24 @@ curl -s -X POST https://casuconsulto.click/api/bouncer/ingest \
        "status":{"nick":"oz","server":"irc.example","ts":1796000000000}}'
 # -> { "ok": true, "accepted": 1, "rejected": 0, "channels": ["#chan"] }
 ```
-event `type`: `message | action | join | part | quit | notice | system`.
+event `type`: `message | action | join | part | quit | nick | mode | kick | notice | system`.
+system events (`join`/`part`/`quit`/`nick`/`mode`/`kick`) carry an empty
+`text` from the daemon and the api synthesizes the display text
+(`joined`, `left (reason)`, `is now known as <new>`, the mode string,
+`kicked <victim>`), so they land in the log as muted system lines
+instead of being dropped for having no body.
 `status.ts` is the heartbeat the ui's online pill reads: fresh within
 60s = online, within 5min = stale, older = offline. every successful
 `ingest` refreshes that timestamp even without a `status` object, so
 the pill stays truthful while the daemon is posting traffic.
+
+the daemon may also send `"users": { "#chan": [{ "nick": "...", "modes": "ov" }] }`
+— its whole membership snapshot per channel, not a delta — whenever
+membership changes, even with an empty `events` array. ingest stores
+each snapshot wholesale at `bouncer:users:<channel>` (an empty list
+clears a stale one), and reports the per-channel counts back.
+modes are irc channel-user modes: `q` owner `~`, `a` admin `&`,
+`o` op `@`, `h` halfop `%`, `v` voice `+`.
 
 ### GET /api/bouncer/messages — ui session
 ```sh
@@ -110,12 +124,25 @@ curl -s -b cookies.txt 'https://casuconsulto.click/api/bouncer/messages?channel=
 # &after=<unix-ms> filters by time; &after=<id> returns messages after that id.
 ```
 
+### GET /api/bouncer/users — ui session
+```sh
+curl -s -b cookies.txt 'https://casuconsulto.click/api/bouncer/users?channel=%23chan'
+# -> { ok, channel, users: [{ nick, modes, prefix }], count, updatedAt, ageMs }
+# the user list is a separate endpoint from the log on purpose: the log
+# is history, this is current state. the ui replaces its whole list
+# from each response, so it always shows the daemon's last snapshot.
+# an unknown channel (or one with no snapshot yet) returns an empty list.
+```
+
 ### POST /api/bouncer/send — ui session
 ```sh
 curl -s -b cookies.txt -X POST https://casuconsulto.click/api/bouncer/send \
   -H 'Content-Type: application/json' -d '{"channel":"#chan","text":"hello","kind":"message"}'
-# -> { "ok": true, "id": "..." }
+# -> { "ok": true, "id": "...", "ids": ["..."], "count": 1 }
 # kind: message | action | join | part. "/me ..." text becomes an action.
+# multiline text splits here, one outbox item per line (empty lines
+# skipped, at most 20 lines, each line at most 500 chars) — "/me ..."
+# applies to every line. the response carries one id per line.
 ```
 
 ### GET /api/bouncer/outbox + POST /api/bouncer/ack — daemon bearer
@@ -144,6 +171,7 @@ curl -s -b cookies.txt https://casuconsulto.click/api/bouncer/status
 | `bouncer:channels` | set | channel names seen or joined |
 | `bouncer:msgs:<channel>` | list | json messages, `RPUSH` + `LTRIM -500`, `{ id, ts, type, channel, nick, text, direction }` |
 | `bouncer:outbox` | list | json outbound items, `{ id, ts, channel, text, kind }` |
+| `bouncer:users:<channel>` | string | json `{ channel, users: [{ nick, modes, prefix }], ts }` membership snapshot |
 | `bouncer:status` | string | json `{ nick, server, ts }` heartbeat |
 
 ## ui behavior
@@ -153,11 +181,18 @@ curl -s -b cookies.txt https://casuconsulto.click/api/bouncer/status
 - channel sidebar (horizontal bar on mobile), daemon status pill
   (online / stale / offline + nick, server, seconds since heartbeat).
 - message log: timestamp, nick, body; own messages amber with a
-  `you` nick, `/me` actions pink italic, joins/parts muted.
-  auto-scrolls only while you are already at the bottom.
-- composer: enter sends; `/me <action>`, `/join #chan`, `/part`.
-  sends render optimistically as pending until the daemon's echo
-  arrives via ingest.
+  `you` nick, `/me` actions pink italic, joins/parts/quits/nicks/
+  modes/kicks muted system lines. auto-scrolls only while you are
+  already at the bottom.
+- user list (right column, collapsible on mobile): ops first, then
+  halfops, voiced, plain, alphabetical inside each tier, with the
+  `@` / `%` / `+` prefix; your own nick is highlighted. it polls
+  `/users` on the same tick as the log and is replaced wholesale
+  from each snapshot, with the snapshot's age shown underneath.
+- composer: a textarea — enter sends, shift+enter adds a line.
+  `/me <action>`, `/join #chan`, `/part` (single-line only).
+  a multiline send goes out as one message per line, one optimistic
+  pending row per line, until each line's daemon echo arrives.
 - polling: ~1750ms while the tab is visible, 10s while hidden,
   plus an immediate poll when the tab comes back.
 

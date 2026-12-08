@@ -11,6 +11,8 @@ const $ = (id) => document.getElementById(id);
 const loginView = $('loginView'), appView = $('appView');
 const loginForm = $('loginForm'), passcodeInput = $('passcode'), loginError = $('loginError');
 const channelList = $('channelList'), logEl = $('log'), emptyState = $('emptyState');
+const userList = $('userList'), userCount = $('userCount'), userMeta = $('userMeta'), userEmpty = $('userEmpty');
+const usersPanel = $('usersPanel'), usersToggle = $('usersToggle');
 const composer = $('composer'), msgInput = $('msgInput'), chanLabel = $('chanLabel');
 const joinForm = $('joinForm'), joinInput = $('joinInput');
 const statusPill = $('statusPill'), statusMeta = $('statusMeta'), logoutBtn = $('logoutBtn');
@@ -24,6 +26,8 @@ let seenIds = new Set();
 let pending = [];            // optimistic own messages awaiting the daemon echo
 let pollTimer = null;
 let authed = false;
+let selfNick = null;         // daemon nick, from the status pill — "you" in the user list
+let usersUpdatedAt = null;   // ts of the user-list snapshot currently shown
 // channel a notification tap (or a ?channel= link) asked for, applied
 // once the app is actually showing a channel list — after login, if
 // the tap landed while logged out.
@@ -53,9 +57,11 @@ function nickColor(nick) {
   return palette[h % palette.length];
 }
 
+const SYS_TYPES = new Set(['join', 'part', 'quit', 'nick', 'mode', 'kick', 'system']);
+
 function renderMessage(m) {
   const row = document.createElement('div');
-  row.className = 'msg' + (m.type === 'action' ? ' action' : '') + (m.direction === 'out' ? ' out' : '') + ((m.type === 'join' || m.type === 'part' || m.type === 'quit' || m.type === 'system') ? ' sys' : '');
+  row.className = 'msg' + (m.type === 'action' ? ' action' : '') + (m.direction === 'out' ? ' out' : '') + (SYS_TYPES.has(m.type) ? ' sys' : '');
   row.dataset.id = m.id;
 
   const ts = document.createElement('span');
@@ -64,7 +70,7 @@ function renderMessage(m) {
   const nick = document.createElement('span');
   nick.className = 'nick';
   nick.textContent = m.direction === 'out' ? 'you' : m.nick;
-  if (m.direction !== 'out' && m.type !== 'join' && m.type !== 'part') nick.style.color = nickColor(m.nick);
+  if (m.direction !== 'out' && !SYS_TYPES.has(m.type)) nick.style.color = nickColor(m.nick);
   const body = document.createElement('span');
   body.className = 'body';
   body.textContent = m.type === 'action' ? `* ${m.nick} ${m.text}` : m.text;
@@ -141,11 +147,54 @@ function renderStatus(status) {
   if (!status) return;
   statusPill.className = 'pill ' + status.state;
   statusPill.textContent = '● ' + status.state;
+  if (status.nick) selfNick = status.nick.toLowerCase();
   const bits = [];
   if (status.nick) bits.push(status.nick);
   if (status.server) bits.push(status.server);
   if (status.ts) bits.push('seen ' + Math.max(0, Math.round((Date.now() - status.ts) / 1000)) + 's ago');
   statusMeta.textContent = bits.join(' · ');
+}
+
+// the user list, from the separate /users endpoint. this replaces the
+// whole list from every response — never an incremental patch — so what
+// is on screen is the daemon's last snapshot, or an empty list when
+// nothing has been reported yet. a failed poll keeps the old list up
+// rather than flashing it away; switching channels clears it first,
+// so one channel's users are never shown as another channel's.
+const MODE_RANK = { '~': 0, '&': 1, '@': 2, '%': 3, '+': 4, '': 5 };
+const MODE_TIER = { '~': 'owner', '&': 'admin', '@': 'op', '%': 'hop', '+': 'voice', '': 'plain' };
+
+function renderUsers(data) {
+  const users = (data && Array.isArray(data.users)) ? [...data.users] : [];
+  users.sort((a, b) => (MODE_RANK[a.prefix || ''] - MODE_RANK[b.prefix || '']) || a.nick.toLowerCase().localeCompare(b.nick.toLowerCase()));
+  usersUpdatedAt = data && data.updatedAt ? data.updatedAt : null;
+  userList.innerHTML = '';
+  for (const u of users) {
+    const li = document.createElement('li');
+    const tier = MODE_TIER[u.prefix || ''] || 'plain';
+    li.className = 'tier-' + tier + (selfNick && u.nick.toLowerCase() === selfNick ? ' self' : '');
+    const pre = document.createElement('span');
+    pre.className = 'uprefix';
+    pre.textContent = u.prefix || '';
+    const name = document.createElement('span');
+    name.className = 'uname';
+    name.textContent = u.nick;
+    li.append(pre, name);
+    userList.appendChild(li);
+  }
+  userCount.textContent = users.length ? `(${users.length})` : '';
+  userEmpty.hidden = users.length > 0;
+  userMeta.textContent = usersUpdatedAt
+    ? 'updated ' + Math.max(0, Math.round((Date.now() - usersUpdatedAt) / 1000)) + 's ago'
+    : 'no snapshot yet';
+}
+
+async function pollUsers() {
+  if (!authed || !current) return;
+  const { res, data } = await api('/users?channel=' + encodeURIComponent(current));
+  if (res.status === 401) { showLogin(); return; }
+  if (!data || !data.ok) return; // transient error: keep the old list
+  renderUsers(data);
 }
 
 function showLogin() {
@@ -165,6 +214,12 @@ function showApp() {
   loginView.hidden = true;
   appView.hidden = false;
   logoutBtn.hidden = false;
+  // on a phone the user list starts collapsed — the log is the point,
+  // the list is one tap away on the toggle.
+  if (window.matchMedia('(max-width: 700px)').matches) {
+    usersPanel.classList.add('collapsed');
+    usersToggle.setAttribute('aria-expanded', 'false');
+  }
   msgInput.focus();
   initPush();
 }
@@ -201,6 +256,7 @@ function startPolling() {
   stopPolling();
   const tick = async () => {
     await poll();
+    await pollUsers();
     pollTimer = setTimeout(tick, document.hidden ? POLL_HIDDEN_MS : POLL_VISIBLE_MS);
   };
   pollTimer = setTimeout(tick, POLL_VISIBLE_MS);
@@ -233,7 +289,9 @@ function switchChannel(ch) {
     history.replaceState(null, '', u.toString());
   } catch { /* url sync is best-effort */ }
   renderChannels();
+  renderUsers(null); // clear the old channel's list at once; the poll refills it
   poll();
+  pollUsers();
 }
 
 // a notification tap on an already-open tab: the service worker tells
@@ -264,13 +322,34 @@ async function sendCurrent(kind, text, channel) {
   return true;
 }
 
+// the composer is a textarea now: enter sends, shift+enter adds a
+// line. a multiline send goes to the api as one post and comes back as
+// one outbox item per line, so the optimistic rows are per line too —
+// same split the api applies (trim, drop empties), so each row matches
+// exactly one daemon echo and the pending-match logic stays per line.
+function autoGrow() {
+  msgInput.style.height = 'auto';
+  msgInput.style.height = Math.min(msgInput.scrollHeight, 132) + 'px';
+}
+
+msgInput.addEventListener('input', autoGrow);
+msgInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    composer.requestSubmit();
+  }
+});
+
 composer.addEventListener('submit', async (e) => {
   e.preventDefault();
   const raw = msgInput.value.trim();
   if (!raw || !current) return;
   msgInput.value = '';
+  autoGrow();
 
-  if (raw.startsWith('/join ')) {
+  // slash commands are single-line only: a multiline paste starting
+  // with /join is a message, not a command.
+  if (!raw.includes('\n') && raw.startsWith('/join ')) {
     const ch = raw.slice(6).trim();
     if (!ch) return;
     const target = ch.startsWith('#') || ch.startsWith('&') ? ch : '#' + ch;
@@ -290,11 +369,20 @@ composer.addEventListener('submit', async (e) => {
   let kind = 'message';
   let text = raw;
   if (raw.startsWith('/me ')) { kind = 'action'; text = raw.slice(4); }
-  const optimistic = { id: 'local-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8), ts: Date.now(), channel: current, text, kind };
+  const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+  if (!lines.length) return;
   if (await sendCurrent(kind, text)) {
-    pending.push(optimistic);
-    renderPending(optimistic);
+    for (const line of lines) {
+      const optimistic = { id: 'local-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8), ts: Date.now(), channel: current, text: line, kind };
+      pending.push(optimistic);
+      renderPending(optimistic);
+    }
   }
+});
+
+usersToggle.addEventListener('click', () => {
+  const collapsed = usersPanel.classList.toggle('collapsed');
+  usersToggle.setAttribute('aria-expanded', String(!collapsed));
 });
 
 joinForm.addEventListener('submit', async (e) => {
