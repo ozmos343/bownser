@@ -24,6 +24,14 @@ let seenIds = new Set();
 let pending = [];            // optimistic own messages awaiting the daemon echo
 let pollTimer = null;
 let authed = false;
+// channel a notification tap (or a ?channel= link) asked for, applied
+// once the app is actually showing a channel list — after login, if
+// the tap landed while logged out.
+let pendingChannel = null;
+try {
+  const q = new URLSearchParams(window.location.search).get('channel');
+  if (q) pendingChannel = q;
+} catch { /* no channel param: first channel wins, as before */ }
 
 async function api(path, opts) {
   const res = await fetch(API + path, Object.assign({ credentials: 'same-origin' }, opts || {}));
@@ -168,7 +176,13 @@ async function bootstrap() {
   renderStatus(data.status);
   renderChannels();
   showApp();
-  if (!current && channels.length) switchChannel(channels[0]);
+  // a notification tap / deep link wins over "first channel". if the
+  // requested channel isn't in the list yet, switchChannel adds it.
+  if (!current && pendingChannel) {
+    const target = pendingChannel;
+    pendingChannel = null;
+    switchChannel(target);
+  } else if (!current && channels.length) switchChannel(channels[0]);
   startPolling();
 }
 
@@ -211,8 +225,29 @@ function switchChannel(ch) {
   logEl.innerHTML = '';
   emptyState.hidden = false;
   chanLabel.textContent = ch;
+  // keep the url honest so a reload, a copy-paste, or a service-worker
+  // navigate lands back on this channel, not the first one.
+  try {
+    const u = new URL(window.location.href);
+    u.searchParams.set('channel', ch);
+    history.replaceState(null, '', u.toString());
+  } catch { /* url sync is best-effort */ }
   renderChannels();
   poll();
+}
+
+// a notification tap on an already-open tab: the service worker tells
+// the live page to switch, instead of opening a second tab. if we're
+// on the login screen, remember it and apply it after login.
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.addEventListener('message', (event) => {
+    const d = event.data || {};
+    if (d.type !== 'hardchats:open-channel' || !d.channel) return;
+    if (!authed) { pendingChannel = d.channel; return; }
+    pendingChannel = null;
+    switchChannel(d.channel);
+    msgInput.focus();
+  });
 }
 
 async function sendCurrent(kind, text, channel) {
@@ -243,7 +278,13 @@ composer.addEventListener('submit', async (e) => {
     return;
   }
   if (raw === '/part') {
-    await sendCurrent('part', '');
+    const parted = current;
+    if (await sendCurrent('part', '')) {
+      // the server drops the parted channel from the ui list on the
+      // next poll; don't sit on its empty log. back to #tcpdirect,
+      // unless that's the one you just parted.
+      if (parted && parted !== '#tcpdirect') switchChannel('#tcpdirect');
+    }
     return;
   }
   let kind = 'message';

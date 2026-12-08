@@ -26,6 +26,15 @@ const STALE_MS = 5 * 60 * 1000;   // ... than this = stale, else offline
 const CHANNEL_RE = /^[#&][A-Za-z0-9_\-\[\]\\`^{}|]{1,50}$/;
 const NICK_RE = /^[A-Za-z0-9_\-\[\]\\`^{}|]{1,32}$/;
 
+// channel list the ui shows: only what oz explicitly joined in the ui,
+// starting with #tcpdirect. the daemon's full set (bouncer:channels) is
+// separate — ingest adds every channel it sees there, for history —
+// so a channel the daemon happens to be in never shows up in the ui
+// just because traffic arrived in it. (dec 7, 2026: oz only wants
+// #tcpdirect listed unless he joins another one himself.)
+const UI_CHANNELS_KEY = 'bouncer:ui-channels';
+const DEFAULT_CHANNEL = '#tcpdirect';
+
 // ---------------------------------------------------------------- kv ---
 
 function kvConfig() {
@@ -280,6 +289,7 @@ function statusOf(raw) {
 
 module.exports = {
   MAX_HISTORY, MAX_TEXT, MAX_EVENTS_PER_INGEST, SESSION_TTL_MS,
+  UI_CHANNELS_KEY, DEFAULT_CHANNEL,
   kv, kvPipeline, kvConfigured,
   sendJson, sendError, readJson, queryOf,
   timingSafeEqual, parseCookies, signSession, verifySession,

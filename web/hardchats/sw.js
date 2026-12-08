@@ -3,7 +3,9 @@
 // push: shows the notification, and records the receipt in indexeddb so
 // the in-page push status line can say when the last push actually
 // arrived on this device. notificationclick: focuses the open hardchats
-// tab, or opens one.
+// tab and tells it to switch to the channel the notification came from,
+// or opens one at the deep-link url. it never opens a second tab just
+// because one is already open on another channel.
 'use strict';
 
 const DB_NAME = 'hardchats';
@@ -61,6 +63,7 @@ self.addEventListener('push', (event) => {
   const title = data.title || 'hardchats';
   const body = data.body || 'new message';
   const url = data.url || '/hardchats/';
+  const channel = data.channel || null;
   event.waitUntil(Promise.all([
     recordReceipt({ ts: Date.now(), title, body }),
     self.registration.showNotification(title, {
@@ -70,19 +73,32 @@ self.addEventListener('push', (event) => {
       tag: data.id || undefined,
       icon: '/hardchats/icon-192.png',
       badge: '/hardchats/icon-192.png',
-      data: { url },
+      data: { url, channel },
     }),
   ]));
 });
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const url = (event.notification.data && event.notification.data.url) || '/hardchats/';
+  const data = event.notification.data || {};
+  const url = data.url || '/hardchats/';
+  const channel = data.channel || null;
   event.waitUntil((async () => {
     const all = await clients.matchAll({ type: 'window', includeUncontrolled: true });
     for (const c of all) {
       try {
         if (new URL(c.url).pathname.startsWith('/hardchats')) {
+          // reuse this tab, don't open another one. tell the live page
+          // to switch channels; the page handles the not-logged-in case
+          // by remembering the channel and applying it after login.
+          // navigate as a backstop so a page that missed the message
+          // still lands on the right channel (its url carries ?channel=).
+          if (channel) {
+            try { c.postMessage({ type: 'hardchats:open-channel', channel, url }); } catch { /* fall through to navigate */ }
+            try {
+              if (new URL(c.url).searchParams.get('channel') !== channel) await c.navigate(url);
+            } catch { /* navigate is best-effort; the message already went out */ }
+          }
           await c.focus();
           return;
         }

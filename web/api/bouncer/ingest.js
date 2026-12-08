@@ -9,7 +9,11 @@
 // join/part/quit/system, not the daemon's echo of your own sends) are
 // fanned out to stored web-push subscriptions before the response, best
 // effort: a push failure never fails the ingest, and the push counts ride
-// along in the response so the daemon log shows they went out.
+// along in the response so the daemon log shows they went out. "not your
+// own sends" needs the nick check, not just direction: the echo comes
+// back from the server as an inbound message from oz[bouncer], so
+// direction alone lets it through and oz gets notified about his own
+// messages. (dec 7, 2026.)
 
 const lib = require('./_lib');
 const push = require('./_push');
@@ -60,6 +64,7 @@ module.exports = async (req, res) => {
   // explicit status when the call doesn't carry new ones. (nov 29: the
   // daemon drained buffered events after an outage but sent no status,
   // so the pill stayed offline while traffic was flowing.)
+  let ownNick = null;
   try {
     const storedRaw = await lib.kv('GET', 'bouncer:status');
     let stored = null;
@@ -72,6 +77,7 @@ module.exports = async (req, res) => {
         : (stored && stored.server) || null,
       ts: provided && provided.ts !== undefined ? lib.normalizeTs(provided.ts) : Date.now(),
     };
+    ownNick = status.nick;
     await lib.kv('SET', 'bouncer:status', JSON.stringify(status));
   } catch (e) { /* heartbeat is best-effort; the ingest itself already landed */ }
 
@@ -83,7 +89,7 @@ module.exports = async (req, res) => {
       (m.type === 'message' || m.type === 'action' || m.type === 'notice') &&
       m.direction === 'in'
     );
-    pushResult = await push.fanOut(pushable);
+    pushResult = await push.fanOut(pushable, { ownNick });
   } catch {
     pushResult = { sent: 0, gone: 0, errors: 1, subs: 0 };
   }

@@ -238,10 +238,18 @@ async function removeSubscriptionByEndpoint(endpoint) {
 // a 410/404 from the push service means the subscription is gone — prune
 // it so the set doesn't rot. never throws: push is best-effort, the ingest
 // it rides on must not fail because a push did.
-
-async function fanOut(messages) {
+// opts.ownNick: the daemon's own nick (oz[bouncer]). its echo comes
+// back from the irc server as an inbound message, so the direction
+// filter alone doesn't catch it — without the nick check, oz gets a
+// push notification for his own messages. (dec 7, 2026.)
+async function fanOut(messages, opts) {
   const result = { sent: 0, gone: 0, errors: 0, subs: 0 };
   if (!messages || !messages.length) return result;
+  const ownNick = opts && typeof opts.ownNick === 'string' ? opts.ownNick.toLowerCase() : null;
+  const pushable = ownNick
+    ? messages.filter((m) => String(m.nick || '').toLowerCase() !== ownNick)
+    : messages;
+  if (!pushable.length) return result;
   if (!vapidConfigured() || !lib.kvConfigured()) return { ...result, skipped: true };
   let subs;
   try {
@@ -253,14 +261,16 @@ async function fanOut(messages) {
   if (!subs.length) return result;
 
   const jobs = [];
-  for (const m of messages) {
+  for (const m of pushable) {
     const payload = {
       title: `${m.channel} — ${m.nick}`,
       body: m.type === 'action' ? `* ${m.nick} ${m.text}` : m.text,
       channel: m.channel,
       id: m.id,
       ts: m.ts,
-      url: '/hardchats/',
+      // deep-link: tapping the notification opens this channel, not
+      // whatever channel the app happened to be sitting on.
+      url: '/hardchats/?channel=' + encodeURIComponent(m.channel),
     };
     for (const { raw, sub } of subs) {
       jobs.push(

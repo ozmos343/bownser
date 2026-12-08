@@ -44,6 +44,10 @@ module.exports = async (req, res) => {
   try {
     await lib.kv('RPUSH', 'bouncer:outbox', JSON.stringify(item));
     await lib.kv('SADD', 'bouncer:channels', channel);
+    // the ui list only changes on an explicit join / part from the ui.
+    // sending a message to a channel does not add it to the list.
+    if (kind === 'join') await lib.kv('SADD', lib.UI_CHANNELS_KEY, channel);
+    if (kind === 'part') await lib.kv('SREM', lib.UI_CHANNELS_KEY, channel);
   } catch (e) {
     return lib.sendError(res, e.status || 502, 'kv unavailable');
   }

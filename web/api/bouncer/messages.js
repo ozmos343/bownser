@@ -23,11 +23,16 @@ module.exports = async (req, res) => {
 
   try {
     const [channels, statusRaw] = await lib.kvPipeline([
-      ['SMEMBERS', 'bouncer:channels'],
+      // the ui list, not the daemon's full set: only #tcpdirect plus
+      // channels oz explicitly joined in the ui. empty set (first run)
+      // falls back to just the default, it doesn't leak the daemon's
+      // whole channel list into the ui.
+      ['SMEMBERS', lib.UI_CHANNELS_KEY],
       ['GET', 'bouncer:status'],
     ]);
     const status = lib.statusOf(statusRaw);
-    const out = { ok: true, channels: (channels || []).sort(), status, messages: [] };
+    const uiChannels = (channels || []).sort();
+    const out = { ok: true, channels: uiChannels.length ? uiChannels : [lib.DEFAULT_CHANNEL], status, messages: [] };
     if (!channel) return lib.sendJson(res, 200, out);
 
     const raw = await lib.kv('LRANGE', lib.channelKey(channel), -limit, -1);
