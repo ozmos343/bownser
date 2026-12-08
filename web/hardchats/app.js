@@ -193,7 +193,13 @@ async function pollUsers() {
   if (!authed || !current) return;
   const { res, data } = await api('/users?channel=' + encodeURIComponent(current));
   if (res.status === 401) { showLogin(); return; }
-  if (!data || !data.ok) return; // transient error: keep the old list
+  // a transient error keeps the old list; a hard error (400/502) says
+  // so in the meta line instead of silently showing a stale list as
+  // current — a broken /users route should be visible, not invisible.
+  if (!data || !data.ok) {
+    if (data && data.error) userMeta.textContent = 'user list unavailable';
+    return;
+  }
   renderUsers(data);
 }
 

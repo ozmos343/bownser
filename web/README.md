@@ -27,7 +27,7 @@ web/
   api/bouncer/auth.js     POST /api/bouncer/auth        (ui login, sets cookie)
   api/bouncer/ingest.js   POST /api/bouncer/ingest      (daemon bearer)
   api/bouncer/messages.js GET  /api/bouncer/messages    (ui session)
-  api/bouncer/users.js    GET  /api/bouncer/users       (ui session)
+                               GET  /api/bouncer/users (rewrite -> messages?users=1, see below)
   api/bouncer/send.js     POST /api/bouncer/send        (ui session)
   api/bouncer/outbox.js   GET  /api/bouncer/outbox      (daemon bearer)
   api/bouncer/ack.js      POST /api/bouncer/ack         (daemon bearer)
@@ -132,6 +132,10 @@ curl -s -b cookies.txt 'https://casuconsulto.click/api/bouncer/users?channel=%23
 # is history, this is current state. the ui replaces its whole list
 # from each response, so it always shows the daemon's last snapshot.
 # an unknown channel (or one with no snapshot yet) returns an empty list.
+# plumbing note: /users is a vercel rewrite to /api/bouncer/messages?users=1,
+# not its own function file — the hub is on vercel's hobby plan, capped at
+# 12 serverless functions, and a 13th file fails the whole deploy. the url
+# stays separate; only the handler is shared (see messages.js).
 ```
 
 ### POST /api/bouncer/send — ui session

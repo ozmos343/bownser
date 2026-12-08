@@ -4,6 +4,18 @@
 // ui bootstraps (and how it checks the session without a login round-trip).
 // after: a unix-ms timestamp returns messages newer than it; an id returns
 // messages after that id in list order. limit defaults to 100, max 200.
+//
+// ?users=1 is the user-list branch, reached through the /api/bouncer/users
+// rewrite (see vercel.json): the log is history, the user list is current
+// state, and it lives at its own url — but the hub is on vercel's hobby
+// plan, capped at 12 serverless functions, and a 13th file (a standalone
+// users.js) fails the whole deploy. so /users rewrites here instead of
+// being its own function file. the branch reads the daemon's last
+// membership snapshot (bouncer:users:<chan>) and returns it whole —
+// { ok, channel, users: [{ nick, modes, prefix }], count, updatedAt,
+// ageMs } — an unknown channel returns an empty list. the ui replaces
+// its whole list from each response, so it always shows the state as
+// it stands, or an empty list when nothing has been reported yet.
 
 const lib = require('./_lib');
 
@@ -20,6 +32,27 @@ module.exports = async (req, res) => {
   const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), 200) : 100;
   const channel = q.channel ? lib.normalizeChannel(q.channel) : null;
   if (q.channel && !channel) return lib.sendError(res, 400, 'invalid channel');
+
+  if (q.users === '1' || q.users === 'true') {
+    if (!channel) return lib.sendError(res, 400, 'channel is required');
+    try {
+      const raw = await lib.kv('GET', lib.usersKey(channel));
+      let stored = null;
+      try { stored = raw ? JSON.parse(raw) : null; } catch { stored = null; }
+      const users = stored && Array.isArray(stored.users) ? stored.users : [];
+      const updatedAt = stored && Number.isFinite(Number(stored.ts)) ? Number(stored.ts) : null;
+      return lib.sendJson(res, 200, {
+        ok: true,
+        channel,
+        users,
+        count: users.length,
+        updatedAt,
+        ageMs: updatedAt ? Date.now() - updatedAt : null,
+      });
+    } catch (e) {
+      return lib.sendError(res, e.status || 502, 'kv unavailable');
+    }
+  }
 
   try {
     const [channels, statusRaw] = await lib.kvPipeline([
