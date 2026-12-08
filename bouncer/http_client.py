@@ -71,19 +71,28 @@ class BouncerApiClient:
             logger.warning("Network error on %s %s: %s", method, endpoint, ue.reason)
             raise
 
-    async def ingest(self, events: List[Dict[str, Any]]) -> bool:
+    async def ingest(self, events: List[Dict[str, Any]], users: Optional[Dict[str, Any]] = None) -> bool:
         """
-        Post a batch of IRC events to /ingest.
-        Returns True on success, False otherwise.
+        Post a batch of IRC events to /ingest, optionally with a
+        channel-membership snapshot ({channel: [{nick, modes, prefix}]}).
+        A users-only call (no events) is a real post, not a no-op:
+        that is how a membership change in a quiet channel reaches
+        the api. Returns True on success, False otherwise.
         """
-        if not events:
+        if not events and users is None:
             return True
 
         # Wrap in payload envelope
-        payload = {"events": events}
+        payload: Dict[str, Any] = {"events": events}
+        if users is not None:
+            payload["users"] = users
         try:
             await asyncio.to_thread(self._sync_request, "ingest", "POST", payload)
-            logger.debug("Successfully ingested %d events", len(events))
+            logger.debug(
+                "Successfully ingested %d events%s",
+                len(events),
+                f" + users for {len(users)} channels" if users is not None else "",
+            )
             return True
         except Exception as exc:
             logger.error("Failed to post /ingest (%d events): %s", len(events), exc)

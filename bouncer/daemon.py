@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Set
 
 from .archiver import DriveArchiver, NdjsonLogger
 from .burst import BurstManager
+from .channel_state import ChannelState
 from .config import BouncerConfig
 from .http_client import BouncerApiClient
 from .irc import IrcClient, IrcEvent
@@ -77,6 +78,13 @@ class BouncerDaemon:
             on_echo=self._handle_outbound_echo,
         )
 
+        # Channel membership state (the user list): the single source
+        # of truth for who is in each channel and with what modes.
+        # Fed every membership event; a snapshot goes up with ingest
+        # whenever it changes, so the ui always shows current state.
+        self.channel_state = ChannelState(self_nick=self.config.irc_nick)
+        self._users_dirty = False
+
         # Burst detection & ANSI art reducer
         self.burst_manager = BurstManager(
             emit_fn=self._append_to_ingest_buffer,
@@ -108,7 +116,20 @@ class BouncerDaemon:
         # 1. Non-blocking disk NDJSON append (raw line always preserved in cold log)
         await self.ndjson_logger.log_event(event_dict)
 
-        # 2. Route through burst detector & ANSI art reducer before API ingestion
+        # 2. Membership state first: every join/part/quit/nick/kick/
+        # mode/names event updates the user list, whether or not it
+        # also becomes a log line. The nick can change on collision
+        # (433), so keep the state's idea of "self" in sync.
+        self.channel_state.self_nick = self.irc_client.nick
+        if self.channel_state.apply_event(event_dict):
+            self._users_dirty = True
+
+        # 3. NAMES replies are state only, never log lines: a 353
+        # carries the whole user list, not a message anyone wrote.
+        if event_dict.get("type") in ("names", "names_end"):
+            return
+
+        # 4. Route through burst detector & ANSI art reducer before API ingestion
         await self.burst_manager.ingest_event(event_dict)
 
     async def _handle_outbound_echo(self, msg: OutboundMessage, line: str):
@@ -156,17 +177,25 @@ class BouncerDaemon:
     async def flush_ingest_buffer(self):
         """Flush available events in buffer to API with bounded retry."""
         batch: List[Dict[str, Any]] = []
+        users = None
         async with self._ingest_lock:
-            if not self._ingest_buffer:
+            if not self._ingest_buffer and not self._users_dirty:
                 return
             # Extract up to 200 events at a time
             while self._ingest_buffer and len(batch) < 200:
                 batch.append(self._ingest_buffer.popleft())
+            # A membership change rides along even when there is no
+            # chat traffic: without this, a join in a quiet channel
+            # would never reach the ui, and the list would go stale.
+            # The snapshot is the whole state, not a delta, so the ui
+            # can replace its list wholesale and never drift.
+            if self._users_dirty:
+                users = self.channel_state.snapshot_all()
 
-        if not batch:
+        if not batch and users is None:
             return
 
-        success = await self.api_client.ingest(batch)
+        success = await self.api_client.ingest(batch, users=users)
         if not success:
             # Re-queue failed batch at front of deque (up to maxlen)
             async with self._ingest_lock:
@@ -177,6 +206,12 @@ class BouncerDaemon:
                 len(batch),
                 len(self._ingest_buffer),
             )
+            return
+        if users is not None:
+            # Only clear the dirty flag on a successful post: a failed
+            # snapshot stays dirty and goes out with the next flush,
+            # so no membership change is ever silently dropped.
+            self._users_dirty = False
 
     async def _outbox_poll_loop(self):
         """
@@ -238,6 +273,13 @@ class BouncerDaemon:
 
         while self._running:
             start_time = time.monotonic()
+            # A fresh connection means a fresh membership picture: the
+            # users from the last connection may have left while we
+            # were away, and NAMES on rejoin rebuilds it from scratch.
+            # Clearing first (and marking dirty, so the empty snapshot
+            # goes out) beats showing a stale list as current.
+            if self.channel_state.clear_all():
+                self._users_dirty = True
             try:
                 logger.info(
                     "Connecting to IRC %s:%d...",

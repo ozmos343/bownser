@@ -22,7 +22,7 @@ logger = logging.getLogger("bouncer.irc")
 class IrcEvent:
     id: str
     ts: float
-    type: str  # privmsg, notice, action, join, part, quit, nick, topic, mode, raw
+    type: str  # privmsg, notice, action, join, part, quit, nick, topic, mode, kick, names, names_end, raw
     channel: str
     nick: str
     target: str
@@ -31,7 +31,7 @@ class IrcEvent:
     extra: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "id": self.id,
             "ts": self.ts,
             "type": self.type,
@@ -40,6 +40,13 @@ class IrcEvent:
             "target": self.target,
             "text": self.text,
         }
+        # extra carries structured detail the flat fields can't: the
+        # NAMES list on a 353, the kick victim on a KICK. empty when
+        # there is nothing to carry, so ordinary events keep their
+        # old shape exactly.
+        if self.extra:
+            out["extra"] = self.extra
+        return out
 
 
 def parse_irc_line(line: str) -> Optional[IrcEvent]:
@@ -225,6 +232,56 @@ def parse_irc_line(line: str) -> Optional[IrcEvent]:
             nick=nick,
             target=channel,
             text=mode_str,
+            raw=raw_copy,
+        )
+
+    elif command == "KICK" and len(args) >= 2:
+        channel = args[0]
+        victim = args[1]
+        reason = args[2] if len(args) > 2 else ""
+        return IrcEvent(
+            id=event_id,
+            ts=now,
+            type="kick",
+            channel=channel,
+            nick=nick,
+            target=victim,
+            text=reason,
+            raw=raw_copy,
+            extra={"victim": victim},
+        )
+
+    elif command == "353" and len(args) >= 4:
+        # RPL_NAMREPLY: <mynick> <symbol> <channel> :<names>
+        # names are space-separated, each optionally prefixed with
+        # mode chars, e.g. '@alice +bob ~carol'. the names list is
+        # staged by the channel state and only committed on 366, so
+        # a multi-message reply never shows a half-built list.
+        channel = args[2]
+        names = args[3].split() if args[3] else []
+        return IrcEvent(
+            id=event_id,
+            ts=now,
+            type="names",
+            channel=channel,
+            nick="",
+            target=channel,
+            text="",
+            raw=raw_copy,
+            extra={"names": names},
+        )
+
+    elif command == "366" and len(args) >= 2:
+        # RPL_ENDOFNAMES: <mynick> <channel> :End of /NAMES list
+        channel = args[1]
+        return IrcEvent(
+            id=event_id,
+            ts=now,
+            type="names_end",
+            channel=channel,
+            nick="",
+            target=channel,
+            text="",
             raw=raw_copy,
         )
 

@@ -83,6 +83,29 @@ class TestIrcParser(unittest.TestCase):
         self.assertEqual(m_event.channel, "#lobby")
         self.assertEqual(m_event.text, "+o User1")
 
+    def test_parse_kick_and_names(self):
+        k_event = parse_irc_line(":Admin!admin@host KICK #lobby Spammer :no spam here")
+        self.assertIsNotNone(k_event)
+        self.assertEqual(k_event.type, "kick")
+        self.assertEqual(k_event.channel, "#lobby")
+        self.assertEqual(k_event.nick, "Admin")
+        self.assertEqual(k_event.target, "Spammer")
+        self.assertEqual(k_event.text, "no spam here")
+        self.assertEqual(k_event.extra.get("victim"), "Spammer")
+
+        # RPL_NAMREPLY (353): stacked prefixes survive in extra
+        n_event = parse_irc_line(":irc.server.com 353 Bouncer = #lobby :@Alice +Bob Carol")
+        self.assertIsNotNone(n_event)
+        self.assertEqual(n_event.type, "names")
+        self.assertEqual(n_event.channel, "#lobby")
+        self.assertEqual(n_event.extra.get("names"), ["@Alice", "+Bob", "Carol"])
+
+        # RPL_ENDOFNAMES (366)
+        e_event = parse_irc_line(":irc.server.com 366 Bouncer #lobby :End of /NAMES list")
+        self.assertIsNotNone(e_event)
+        self.assertEqual(e_event.type, "names_end")
+        self.assertEqual(e_event.channel, "#lobby")
+
 
 if __name__ == "__main__":
     unittest.main()

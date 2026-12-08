@@ -37,7 +37,7 @@ class TestDaemonIntegration(unittest.IsolatedAsyncioTestCase):
     async def test_inbound_buffering_and_batch_flush(self):
         ingested_batches = []
 
-        async def mock_ingest(events):
+        async def mock_ingest(events, users=None):
             ingested_batches.append(events)
             return True
 
@@ -63,7 +63,7 @@ class TestDaemonIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def test_inbound_retry_and_bounded_capacity(self):
         # Mock ingest failing initially
-        async def mock_ingest_fail(events):
+        async def mock_ingest_fail(events, users=None):
             return False
 
         self.daemon.api_client.ingest = mock_ingest_fail
@@ -156,7 +156,7 @@ class TestDaemonIntegration(unittest.IsolatedAsyncioTestCase):
         self.daemon.burst_manager.window_sec = 0.05
 
         ingested_batches = []
-        async def mock_ingest(events):
+        async def mock_ingest(events, users=None):
             ingested_batches.append(events)
             return True
 
@@ -186,6 +186,62 @@ class TestDaemonIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(ingested_batches), 1)
         self.assertEqual(len(ingested_batches[0]), 1)
         self.assertIn("ansi art block", ingested_batches[0][0]["text"])
+
+    async def test_users_snapshot_rides_with_flush(self):
+        calls = []
+
+        async def mock_ingest(events, users=None):
+            calls.append((events, users))
+            return True
+
+        self.daemon.api_client.ingest = mock_ingest
+
+        # a join changes membership but adds a log event too
+        ev = IrcEvent("id-j", 100.0, "join", "#test_chan", "alice", "#test_chan", "")
+        await self.daemon._handle_irc_event(ev)
+        await self.daemon.flush_ingest_buffer()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1], {"#test_chan": [{"nick": "alice", "modes": "", "prefix": ""}]})
+        # dirty flag cleared: a second flush with nothing new posts nothing
+        await self.daemon.flush_ingest_buffer()
+        self.assertEqual(len(calls), 1)
+
+        # a mode change rides along too — and it is also a log line,
+        # so the batch carries the mode event as well as the snapshot
+        ev = IrcEvent("id-m", 101.0, "mode", "#test_chan", "alice", "#test_chan", "+v alice")
+        await self.daemon._handle_irc_event(ev)
+        await self.daemon.flush_ingest_buffer()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls[1][0]), 1)
+        self.assertEqual(calls[1][0][0]["type"], "mode")
+        self.assertEqual(calls[1][1], {"#test_chan": [{"nick": "alice", "modes": "v", "prefix": "+"}]})
+
+    async def test_names_events_update_state_not_log(self):
+        calls = []
+
+        async def mock_ingest(events, users=None):
+            calls.append((events, users))
+            return True
+
+        self.daemon.api_client.ingest = mock_ingest
+
+        names = IrcEvent("id-n", 100.0, "names", "#test_chan", "", "#test_chan", "")
+        names.extra = {"names": ["@alice", "bob"]}
+        end = IrcEvent("id-e", 101.0, "names_end", "#test_chan", "", "#test_chan", "")
+        await self.daemon._handle_irc_event(names)
+        await self.daemon._handle_irc_event(end)
+        # names never enter the ingest buffer as log lines
+        self.assertEqual(len(self.daemon._ingest_buffer), 0)
+        await self.daemon.flush_ingest_buffer()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], [])
+        self.assertEqual(
+            calls[0][1],
+            {"#test_chan": [
+                {"nick": "alice", "modes": "o", "prefix": "@"},
+                {"nick": "bob", "modes": "", "prefix": ""},
+            ]},
+        )
 
     async def test_reconnect_backoff_logic(self):
         # Verify backoff calculation behavior
