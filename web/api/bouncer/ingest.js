@@ -1,6 +1,13 @@
 // POST /api/bouncer/ingest — daemon -> kv. bearer BOUNCER_API_TOKEN.
 // body: { "events": [ { channel, nick, text, type?, ts?, id?, direction? } ],
+//         "users": { "#chan": [ { nick, modes } ] },
 //         "status": { "nick": "...", "server": "...", "ts": 123 } }
+// "users" is the daemon's whole membership snapshot per channel — the
+// state as it stands, not a delta — sent whenever it changes, even with
+// an empty events array (a join in a quiet channel still has to reach
+// the ui). each snapshot overwrites bouncer:users:<chan> wholesale, so
+// the ui's separate /users endpoint always reads current state, and a
+// channel reported as [] clears a stale list instead of leaving it up.
 // events are appended per channel (RPUSH + LTRIM to the history cap),
 // channels are added to the bouncer:channels set, and status (when given)
 // refreshes bouncer:status, which is what the ui uses for the online pill.
@@ -46,11 +53,28 @@ module.exports = async (req, res) => {
     byChannel.get(msg.channel).push(msg);
   }
 
+  // membership snapshot, when the daemon sends one. a malformed users
+  // body is a 400 — silently dropping it would leave the ui showing a
+  // list the daemon no longer believes in, which is exactly the drift
+  // this endpoint exists to prevent.
+  let users = null;
+  if (body.users !== undefined) {
+    users = lib.normalizeUsers(body.users);
+    if (users === null) return lib.sendError(res, 400, 'users must be an object of channel to user lists');
+  }
+
   const commands = [];
   for (const [channel, msgs] of byChannel) {
     commands.push(['SADD', 'bouncer:channels', channel]);
     commands.push(['RPUSH', lib.channelKey(channel), ...msgs.map((m) => JSON.stringify(m))]);
     commands.push(['LTRIM', lib.channelKey(channel), -lib.MAX_HISTORY, -1]);
+  }
+  if (users) {
+    const now = Date.now();
+    for (const [channel, list] of Object.entries(users)) {
+      commands.push(['SADD', 'bouncer:channels', channel]);
+      commands.push(['SET', lib.usersKey(channel), JSON.stringify({ channel, users: list, ts: now })]);
+    }
   }
   try {
     if (commands.length) await lib.kvPipeline(commands);
@@ -93,5 +117,9 @@ module.exports = async (req, res) => {
   } catch {
     pushResult = { sent: 0, gone: 0, errors: 1, subs: 0 };
   }
-  return lib.sendJson(res, 200, { ok: true, accepted, rejected, channels: [...byChannel.keys()], push: pushResult });
+  return lib.sendJson(res, 200, {
+    ok: true, accepted, rejected, channels: [...byChannel.keys()],
+    users: users ? Object.fromEntries(Object.entries(users).map(([c, l]) => [c, l.length])) : undefined,
+    push: pushResult,
+  });
 };

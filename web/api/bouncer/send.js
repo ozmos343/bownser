@@ -2,10 +2,20 @@
 // body: { "channel": "#chan", "text": "...", "kind": "message" }
 // kind: message | action | join | part. "/me ..." text is rewritten to an
 // action here as well as in the ui, so either path behaves the same.
-// the item is pushed to bouncer:outbox for the daemon to pop. it is NOT
-// written to the channel history here: the daemon's ingest of its own echo
-// is the single source of truth for the log, so a message can never appear
-// twice. the ui renders what you sent optimistically until the echo arrives.
+// multiline text is split here, into one outbox item per line: irc has
+// no multiline message, and the split belongs at the api boundary, not
+// in the ui (one post, many items) and not only in the daemon (whose
+// echo is per outbox item — split here and each line gets its own echo,
+// its own optimistic row, and its own ack, instead of one echo carrying
+// the whole block). empty lines are skipped, each line is still capped
+// at 500 chars, and a post over MAX_LINES_PER_SEND lines is rejected
+// outright rather than silently truncated. "/me ..." applies to every
+// line: a multiline /me is one action per line.
+// the items are pushed to bouncer:outbox for the daemon to pop. they are
+// NOT written to the channel history here: the daemon's ingest of its
+// own echo is the single source of truth for the log, so a message can
+// never appear twice. the ui renders what you sent optimistically until
+// the echo arrives.
 
 const lib = require('./_lib');
 
@@ -31,18 +41,34 @@ module.exports = async (req, res) => {
   let kind = typeof body.kind === 'string' && KINDS.has(body.kind) ? body.kind : 'message';
   let text = typeof body.text === 'string' ? body.text : '';
 
+  let lines;
   if (kind === 'join' || kind === 'part') {
-    text = '';
+    lines = [''];
   } else {
     if (text.startsWith('/me ')) { kind = 'action'; text = text.slice(4); }
-    const cleaned = lib.cleanText(text);
-    if (cleaned === null) return lib.sendError(res, 400, 'text is required and at most 500 chars');
-    text = cleaned;
+    const rawLines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+    if (rawLines.length > lib.MAX_LINES_PER_SEND) {
+      return lib.sendError(res, 400, `at most ${lib.MAX_LINES_PER_SEND} lines per message`);
+    }
+    lines = [];
+    for (const raw of rawLines) {
+      const cleaned = lib.cleanText(raw);
+      if (cleaned === null) {
+        // cleanText returns null for an empty line AND for a line over
+        // 500 chars; only the latter is an error — empty lines are
+        // skipped, long lines are rejected with the reason named.
+        if (raw.trim()) return lib.sendError(res, 400, 'each line is at most 500 chars');
+        continue;
+      }
+      lines.push(cleaned);
+    }
+    if (!lines.length) return lib.sendError(res, 400, 'text is required');
   }
 
-  const item = { id: lib.newId(), ts: Date.now(), channel, text, kind };
+  const now = Date.now();
+  const items = lines.map((line, i) => ({ id: lib.newId(), ts: now + i, channel, text: line, kind }));
   try {
-    await lib.kv('RPUSH', 'bouncer:outbox', JSON.stringify(item));
+    await lib.kvPipeline(items.map((item) => ['RPUSH', 'bouncer:outbox', JSON.stringify(item)]));
     await lib.kv('SADD', 'bouncer:channels', channel);
     // the ui list only changes on an explicit join / part from the ui.
     // sending a message to a channel does not add it to the list.
@@ -51,5 +77,5 @@ module.exports = async (req, res) => {
   } catch (e) {
     return lib.sendError(res, e.status || 502, 'kv unavailable');
   }
-  return lib.sendJson(res, 200, { ok: true, id: item.id });
+  return lib.sendJson(res, 200, { ok: true, id: items[0].id, ids: items.map((i) => i.id), count: items.length });
 };

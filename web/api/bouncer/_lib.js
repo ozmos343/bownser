@@ -18,6 +18,8 @@ const crypto = require('crypto');
 const MAX_HISTORY = 500;          // messages kept per channel
 const MAX_TEXT = 500;             // chars per message
 const MAX_EVENTS_PER_INGEST = 200;
+const MAX_USERS_PER_CHANNEL = 1000; // nicks kept in a user-list snapshot
+const MAX_LINES_PER_SEND = 20;    // lines one multiline /send may split into
 const MAX_BODY_BYTES = 256 * 1024;
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24h
 const ONLINE_MS = 60 * 1000;      // heartbeat fresher than this = online
@@ -228,6 +230,41 @@ function channelKey(chan) {
   return `bouncer:msgs:${chan.toLowerCase()}`;
 }
 
+function usersKey(chan) {
+  return `bouncer:users:${chan.toLowerCase()}`;
+}
+
+// user-list snapshots: { "#chan": [ { nick, modes } ] }, modes a string
+// of irc channel-user mode letters (q/a/o/h/v). the prefix is derived
+// here, so a daemon that sends only modes still renders right, and a
+// stale prefix can never disagree with the modes it claims.
+const MODE_PREFIX = { q: '~', a: '&', o: '@', h: '%', v: '+' };
+function normalizeUsers(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+  const out = {};
+  for (const [rawChan, rawUsers] of Object.entries(input)) {
+    const channel = normalizeChannel(rawChan);
+    if (!channel || !Array.isArray(rawUsers)) continue;
+    // channel identity is case-insensitive; the map key is the
+    // lowercased form, matching the kv key usersKey() builds.
+    const key = channel.toLowerCase();
+    const users = [];
+    for (const u of rawUsers) {
+      if (!u || typeof u !== 'object') continue;
+      if (!validNick(u.nick)) continue;
+      const modes = typeof u.modes === 'string'
+        ? [...new Set(u.modes.split('').filter((m) => MODE_PREFIX[m]))]
+          .sort((a, b) => 'qaohv'.indexOf(a) - 'qaohv'.indexOf(b)).join('')
+        : '';
+      const prefix = modes ? MODE_PREFIX[modes[0]] : '';
+      users.push({ nick: u.nick, modes, prefix });
+      if (users.length >= MAX_USERS_PER_CHANNEL) break;
+    }
+    out[key] = users;
+  }
+  return out;
+}
+
 function validNick(nick) {
   return typeof nick === 'string' && NICK_RE.test(nick);
 }
@@ -256,17 +293,43 @@ function normalizeTs(ts) {
 }
 
 // normalize one inbound event into the stored message shape, or null if bad.
+// system events (join/part/quit/nick/mode/kick) carry their meaning in
+// the type + nick + target, not in a text body — the daemon sends them
+// with an empty text, and the old "text is required" rule dropped every
+// one of them before they reached the log. so for those types an empty
+// text is fine, and the display text is synthesized here, in one place,
+// so the stored history reads the same no matter which client renders it.
+//   join  -> "joined"            part -> "left" / "left (reason)"
+//   quit  -> "quit" / "quit (reason)"
+//   nick  -> "is now known as <new>"   mode -> the mode string, as sent
+//   kick  -> "kicked <victim>" / "kicked <victim> (reason)"
+const SYSTEM_TYPES = new Set(['join', 'part', 'quit', 'nick', 'mode', 'kick', 'system']);
 function normalizeEvent(ev) {
   if (!ev || typeof ev !== 'object') return null;
   const channel = normalizeChannel(ev.channel);
   if (!channel) return null;
-  const text = cleanText(ev.text);
-  if (text === null) return null;
   const nick = typeof ev.nick === 'string' && ev.nick ? ev.nick.slice(0, 32) : 'unknown';
-  const type = ['message', 'action', 'join', 'part', 'quit', 'notice', 'system'].includes(ev.type) ? ev.type : 'message';
+  const type = ['message', 'action', 'join', 'part', 'quit', 'nick', 'mode', 'kick', 'notice', 'system'].includes(ev.type) ? ev.type : 'message';
   const direction = ev.direction === 'out' ? 'out' : 'in';
   const ts = normalizeTs(ev.ts);
-  return { id: typeof ev.id === 'string' && ev.id ? ev.id.slice(0, 64) : newId(), ts, type, channel, nick, text, direction };
+  const id = typeof ev.id === 'string' && ev.id ? ev.id.slice(0, 64) : newId();
+  if (SYSTEM_TYPES.has(type)) {
+    const raw = typeof ev.text === 'string' ? ev.text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '').trim() : '';
+    const target = typeof ev.target === 'string' ? ev.target.slice(0, 32) : '';
+    let text;
+    if (type === 'join') text = 'joined';
+    else if (type === 'part') text = raw ? `left (${raw})` : 'left';
+    else if (type === 'quit') text = raw ? `quit (${raw})` : 'quit';
+    else if (type === 'nick') text = (target || raw) ? `is now known as ${target || raw}` : 'changed nick';
+    else if (type === 'mode') text = raw || 'changed modes';
+    else if (type === 'kick') text = target ? (raw ? `kicked ${target} (${raw})` : `kicked ${target}`) : 'kicked someone';
+    else text = raw || null;
+    if (text === null) return null;
+    return { id, ts, type, channel, nick, text, direction };
+  }
+  const text = cleanText(ev.text);
+  if (text === null) return null;
+  return { id, ts, type, channel, nick, text, direction };
 }
 
 function statusOf(raw) {
@@ -288,12 +351,12 @@ function statusOf(raw) {
 }
 
 module.exports = {
-  MAX_HISTORY, MAX_TEXT, MAX_EVENTS_PER_INGEST, SESSION_TTL_MS,
+  MAX_HISTORY, MAX_TEXT, MAX_EVENTS_PER_INGEST, MAX_USERS_PER_CHANNEL, MAX_LINES_PER_SEND, SESSION_TTL_MS,
   UI_CHANNELS_KEY, DEFAULT_CHANNEL,
   kv, kvPipeline, kvConfigured,
   sendJson, sendError, readJson, queryOf,
   timingSafeEqual, parseCookies, signSession, verifySession,
   sessionCookie, clearSessionCookie, isHttps,
   authedUi, authedDaemon, requireUi, requireDaemon, passcodeMatches,
-  normalizeChannel, channelKey, validNick, cleanText, newId, normalizeEvent, normalizeTs, statusOf,
+  normalizeChannel, channelKey, usersKey, validNick, cleanText, newId, normalizeEvent, normalizeUsers, normalizeTs, statusOf,
 };
