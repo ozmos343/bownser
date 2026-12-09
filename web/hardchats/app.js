@@ -28,7 +28,7 @@ let seenIds = new Set();
 let pending = [];            // optimistic own messages awaiting the daemon echo
 let pollTimer = null;
 let authed = false;
-let uploadBusy = false;     // an image upload is in flight — the status line is its, not push's
+let uploadBusy = false;     // a file upload is in flight — the status line is its, not push's
 let selfNick = null;         // daemon nick, from the status pill — "you" in the user list
 let usersUpdatedAt = null;   // ts of the user-list snapshot currently shown
 // channel a notification tap (or a ?channel= link) asked for, applied
@@ -452,13 +452,13 @@ composer.addEventListener('submit', async (e) => {
   }
 });
 
-// ------------------------------------------------------- image upload ---
-// pick (📎) or drop an image -> GET /api/bouncer/upload-token -> POST the
-// file to the up-service as multipart {file, token} -> on success, send
-// ONE message via the existing /send: "<url> — <description>", or just
-// the url when the service had no description (describe is a bonus
-// there, never a blocker — the upload still succeeds and the message
-// still goes out). the sent url linkifies via linkifyText, same as any
+// -------------------------------------------------------- file upload ---
+// pick (📎), drop, or paste an image or audio file -> GET
+// /api/bouncer/upload-token -> POST the file to the up-service as
+// multipart {file, token} -> on success, send ONE message via the
+// existing /send: "<url> — <description>" for images, just the url
+// for audio (there is no description — the up-service describes
+// images only). the sent url linkifies via linkifyText, same as any
 // pasted link. on any failure the status line says so in plain text
 // and nothing is sent. the send api and the daemon are untouched.
 // two things outside this file gate the flow end to end: dns for
@@ -472,10 +472,12 @@ function setUploadStatus(text) {
   pushStatus.textContent = text;
 }
 
-async function uploadImage(file) {
+async function uploadFile(file) {
   if (!current) { setUploadStatus('upload: pick a channel first.'); return; }
-  if (!file || !file.type || !file.type.startsWith('image/')) {
-    setUploadStatus('upload: only images — jpeg, png, webp, gif, heic.');
+  const isImage = file && file.type && file.type.startsWith('image/');
+  const isAudio = file && file.type && file.type.startsWith('audio/');
+  if (!isImage && !isAudio) {
+    setUploadStatus('upload: only images and audio — jpeg, png, webp, gif, heic, mp3, wav, ogg, m4a.');
     return;
   }
   if (uploadBusy) return;
@@ -490,7 +492,9 @@ async function uploadImage(file) {
     const form = new FormData();
     form.append('file', file);
     form.append('token', data.token);
-    setUploadStatus('describing…');
+    // audio has no description: skip the describing state entirely,
+    // the upload goes straight to the send below.
+    if (isImage) setUploadStatus('describing…');
     const upRes = await fetch(data.uploadUrl, { method: 'POST', body: form });
     let upData = null;
     try { upData = await upRes.json(); } catch { /* non-json body */ }
@@ -498,7 +502,7 @@ async function uploadImage(file) {
       const detail = upData && (upData.detail || upData.error);
       throw new Error(detail || ('upload failed: ' + upRes.status));
     }
-    const text = upData.description ? upData.url + ' — ' + upData.description : upData.url;
+    const text = (isImage && upData.description) ? upData.url + ' — ' + upData.description : upData.url;
     const sent = await api('/send', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -522,12 +526,21 @@ async function uploadImage(file) {
   }
 }
 
+// several files at once (a multi-file paste or drop) go one at a
+// time, in order, one message per file — the same one-message-per-
+// item pattern as a multiline send. uploadFile's uploadBusy guard
+// only blocks a second upload started while one is in flight; these
+// awaits are sequential, so each starts after the last finished.
+async function uploadFiles(files) {
+  for (const file of files) await uploadFile(file);
+}
+
 attachBtn.addEventListener('click', () => fileInput.click());
 
 fileInput.addEventListener('change', () => {
   const file = fileInput.files && fileInput.files[0];
   fileInput.value = '';
-  if (file) uploadImage(file);
+  if (file) uploadFile(file);
 });
 
 // drag and drop onto the log / composer, not just the picker: the
@@ -549,8 +562,35 @@ chatPanel.addEventListener('dragleave', (e) => {
 chatPanel.addEventListener('drop', (e) => {
   e.preventDefault();
   chatPanel.classList.remove('dragover');
-  const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-  if (file) uploadImage(file);
+  const files = e.dataTransfer && e.dataTransfer.files ? [...e.dataTransfer.files] : [];
+  if (files.length) uploadFiles(files);
+});
+
+// paste: ctrl+v on desktop, paste from the clipboard on mobile —
+// same event path either way (mobile browsers fire paste on the
+// focused editable, i.e. the composer). read the clipboard items,
+// take image and audio files, run them through the exact same upload
+// flow as attach/drop. a clipboard with no file in it is a plain
+// text paste: do nothing and never preventDefault, so text still
+// lands in the composer untouched. the listener is document-wide but
+// only fires when the paste target is inside the chat panel, or the
+// page body itself (clicking the log leaves focus on the body) — a
+// paste into the join box or the passcode field is never touched.
+document.addEventListener('paste', async (e) => {
+  if (!authed || !current) return;
+  const t = e.target;
+  const inChat = t && (chatPanel.contains(t) || t === document.body || t === document.documentElement);
+  if (!inChat) return;
+  const items = (e.clipboardData && e.clipboardData.items) || [];
+  const files = [];
+  for (const item of items) {
+    if (item.kind !== 'file') continue;
+    const f = item.getAsFile();
+    if (f && f.type && (f.type.startsWith('image/') || f.type.startsWith('audio/'))) files.push(f);
+  }
+  if (!files.length) return; // plain text paste: leave it alone
+  e.preventDefault();
+  await uploadFiles(files);
 });
 
 usersToggle.addEventListener('click', () => {
