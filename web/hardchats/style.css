@@ -118,7 +118,7 @@ code { font-family: var(--mono); color: var(--amber); font-size: 12px; }
   flex: 1; overflow-y: auto; padding: 10px 12px; min-height: 280px; max-height: 62vh;
   font-family: var(--mono); font-size: 13.5px; line-height: 1.55;
 }
-.msg { padding: 1px 0; overflow-wrap: anywhere; }
+.msg { padding: 1px 0; overflow-wrap: anywhere; cursor: pointer; }
 .msg .ts { color: var(--muted); margin-right: 8px; font-size: 12px; }
 .msg .nick { font-weight: 700; margin-right: 8px; }
 .msg .mprefix { font-weight: 700; margin-right: 2px; }

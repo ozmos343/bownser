@@ -30,6 +30,7 @@ let pollTimer = null;
 let authed = false;
 let uploadBusy = false;     // a file upload is in flight — the status line is its, not push's
 let pendingFiles = [];       // staged attachments: [{file, url}] — url is the preview object url, images only
+let mentionNick = null;      // the mention the composer currently carries, if any — the durable state behind the "nick: " in the box
 let selfNick = null;         // daemon nick, from the status pill — "you" in the user list
 let usersUpdatedAt = null;   // ts of the user-list snapshot currently shown
 // channel a notification tap (or a ?channel= link) asked for, applied
@@ -108,6 +109,10 @@ function renderMessage(m) {
   const row = document.createElement('div');
   row.className = 'msg' + (m.type === 'action' ? ' action' : '') + (m.direction === 'out' ? ' out' : '') + (SYS_TYPES.has(m.type) ? ' sys' : '');
   row.dataset.id = m.id;
+  // tappable rows: an inbound chat row carries its author's nick, so a
+  // tap can mention them. system lines have no one to address, own
+  // rows are you, and mentioning yourself is never useful.
+  if (m.direction !== 'out' && !SYS_TYPES.has(m.type) && m.nick && m.nick !== selfNick) row.dataset.nick = m.nick;
 
   const ts = document.createElement('span');
   ts.className = 'ts';
@@ -271,6 +276,7 @@ function showLogin() {
   pushBtn.hidden = true;
   pushStatus.hidden = true;
   clearPending(); // staged attachments don't survive a logout
+  mentionNick = null; // neither does the mention
   stopPolling();
   passcodeInput.focus();
 }
@@ -353,6 +359,7 @@ function switchChannel(ch) {
   seenIds = new Set();
   pending = [];
   clearPending(); // staged attachments belong to the old channel
+  mentionNick = null; // so does the mention
   logEl.innerHTML = '';
   emptyState.hidden = false;
   chanLabel.textContent = ch;
@@ -415,6 +422,58 @@ msgInput.addEventListener('keydown', (e) => {
   }
 });
 
+// ------------------------------------------------------- tap to mention --
+// every message row is tappable: tap one and its author lands in the
+// composer as a mention ("nick: "). one mention at a time, held in
+// mentionNick — the durable state — and rendered into the box from
+// that state; tapping another row replaces it, never stacks. the
+// mention is parsed back out of the text too (a leading "word: " is
+// the mention slot), so the box and the state can't drift apart: the
+// state says what the mention IS, the text shows it.
+function mentionPrefix(nick) { return nick + ': '; }
+
+function stripMention(text, nick) {
+  const prefix = mentionPrefix(nick);
+  return text.startsWith(prefix) ? text.slice(prefix.length) : text;
+}
+
+function stripLeadingMention(text) {
+  // any leading "word: " is a mention, whoever put it there — a
+  // hand-typed "bob: hi" gets replaced just like a tapped one, so a
+  // tap never stacks a second mention onto the first.
+  return text.replace(/^[^\s:]+:\s?/, '');
+}
+
+function setMention(nick) {
+  if (!nick || !current) return;
+  const body = stripLeadingMention(msgInput.value);
+  // a slash command and a mention don't mix — leave the command alone.
+  if (body.trimStart().startsWith('/')) return;
+  mentionNick = nick;
+  msgInput.value = mentionPrefix(nick) + body;
+  autoGrow();
+  msgInput.focus();
+  msgInput.setSelectionRange(msgInput.value.length, msgInput.value.length);
+}
+
+function reconcileMention() {
+  // the box is editable: if the text no longer starts with the mention
+  // prefix, the user deleted it by hand and the state goes with it.
+  if (mentionNick && !msgInput.value.startsWith(mentionPrefix(mentionNick))) mentionNick = null;
+}
+
+msgInput.addEventListener('input', reconcileMention);
+
+logEl.addEventListener('click', (e) => {
+  if (e.target.closest('a')) return; // links follow the link, not a mention
+  const sel = window.getSelection();
+  if (sel && !sel.isCollapsed) return; // selecting text is not a tap
+  const row = e.target.closest('.msg');
+  const nick = row && row.dataset.nick;
+  if (!nick) return;
+  setMention(nick);
+});
+
 composer.addEventListener('submit', async (e) => {
   e.preventDefault();
   if (!current) return;
@@ -422,18 +481,25 @@ composer.addEventListener('submit', async (e) => {
   if (!raw && !pendingFiles.length) return;
   msgInput.value = '';
   autoGrow();
+  // the mention is spent on send either way — the composer clears.
+  // commands are detected on the text with the mention stripped, so a
+  // tapped mention in front of "/join #x" doesn't break the command;
+  // plain messages keep the mention, where it IS the address.
+  const mention = mentionNick;
+  mentionNick = null;
+  const body = mention ? stripMention(raw, mention) : raw;
 
   if (raw) {
     // slash commands are single-line only: a multiline paste starting
     // with /join is a message, not a command.
-    if (!raw.includes('\n') && raw.startsWith('/join ')) {
-      const ch = raw.slice(6).trim();
+    if (!body.includes('\n') && body.startsWith('/join ')) {
+      const ch = body.slice(6).trim();
       if (!ch) return;
       const target = ch.startsWith('#') || ch.startsWith('&') ? ch : '#' + ch;
       if (await sendCurrent('join', '', target)) switchChannel(target);
       return;
     }
-    if (raw === '/part') {
+    if (body === '/part') {
       const parted = current;
       if (await sendCurrent('part', '')) {
         // the server drops the parted channel from the ui list on the
@@ -445,7 +511,7 @@ composer.addEventListener('submit', async (e) => {
     }
     let kind = 'message';
     let text = raw;
-    if (raw.startsWith('/me ')) { kind = 'action'; text = raw.slice(4); }
+    if (body.startsWith('/me ')) { kind = 'action'; text = body.slice(4); }
     const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
     if (!lines.length) return;
     if (await sendCurrent(kind, text)) {

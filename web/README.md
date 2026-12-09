@@ -223,7 +223,8 @@ as-is at `files/<16-hex-id>.<ext>` with a `<id>.meta.json` sidecar,
 and describes images in one sentence via the 343 harness — a describe
 failure never fails the upload, `description` just comes back null.
 serving is one path per modality, no extension in the url:
-`GET /img/<id>`, `/audio/<id>`, `/txt/<id>`, `/json/<id>` (the old
+`GET /img/<id>`, `/audio/<id>`, `/txt/<id>` (json is text — it lives
+under `/txt/`, served as `application/json`; the old
 `GET /<id>.<ext>` shape still works); `GET /<id>.json` the sidecar,
 `GET /health` is `{"ok": true}`. the shared secret
 `UPLOAD_TOKEN_SECRET` lives in `/srv/projects/up/up.env` on the box
@@ -251,6 +252,18 @@ hit again to retry it. the sent url linkifies via the existing
 post is an ordinary `/send` message, one line, optimistic pending
 row until the daemon echo arrives. switching channel or logging out
 drops staged files.
+
+tap to mention: every chat row is tappable — tap one and its author
+lands in the composer as a mention (`nick: `, the irc address form).
+one mention at a time, held in `mentionNick` state and rendered into
+the box from that state; tapping another row replaces it, never
+stacks, and a hand-typed leading `word: ` is replaced the same way.
+the box stays editable: deleting the prefix by hand clears the state.
+links still follow the link, and selecting text is never treated as a
+tap. system lines, own rows, and your own nick are not mentionable.
+a mention in front of a slash command is stripped for command
+detection, so `/join` still works; plain messages keep the mention,
+where it is the address. switching channel or logging out clears it.
 
 ## kv data model
 
