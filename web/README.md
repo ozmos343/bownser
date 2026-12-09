@@ -210,6 +210,10 @@ curl -s -b cookies.txt https://casuconsulto.click/api/bouncer/status
   `/me <action>`, `/join #chan`, `/part` (single-line only).
   a multiline send goes out as one message per line, one optimistic
   pending row per line, until each line's daemon echo arrives.
+- links in messages are linkified in the ui (http(s):// and www.),
+  opening in a new tab (`target="_blank"` + `rel="noopener"`); the
+  text is html-escaped first, so a message can never inject markup.
+  trailing punctuation and unbalanced closers stay outside the link.
 - polling: ~1750ms while the tab is visible, 10s while hidden,
   plus an immediate poll when the tab comes back. the next tick is
   scheduled in a `finally`, so one rejected fetch can stale a single

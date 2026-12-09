@@ -59,6 +59,47 @@ function nickColor(nick) {
 
 const SYS_TYPES = new Set(['join', 'part', 'quit', 'nick', 'mode', 'kick', 'system']);
 
+// linkifyText — pure function (no dom): escape the text, then wrap
+// http(s):// and www. urls in anchors that open in a new tab. the
+// href is built only from the matched url, so no other scheme can
+// sneak in (no javascript:); the regex excludes quotes, angle
+// brackets and whitespace, so a url can never break out of its
+// attribute. trailing punctuation (.,;:!?) and an unbalanced closer
+// stay outside the link — "see https://x.example/a." links the url,
+// not the full stop. www. links get an https:// href.
+function escapeHtml(s) {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+function linkifyText(text) {
+  const urlRe = /\b(?:https?:\/\/|www\.)[^\s<>"']+/gi;
+  const closers = { ')': '(', ']': '[', '}': '{' };
+  let out = '';
+  let last = 0;
+  let m;
+  while ((m = urlRe.exec(text)) !== null) {
+    let url = m[0];
+    // strip trailing punctuation / unbalanced closers from the match;
+    // the stripped suffix stays in the text after the link, it is not
+    // dropped — "see https://x/a." keeps its full stop.
+    while (url.length && /[.,;:!?]/.test(url[url.length - 1])) url = url.slice(0, -1);
+    while (url.length) {
+      const c = url[url.length - 1];
+      const open = closers[c];
+      if (!open) break;
+      const opens = (url.match(new RegExp('\\' + open, 'g')) || []).length;
+      const closes = (url.match(new RegExp('\\' + c, 'g')) || []).length;
+      if (closes > opens) url = url.slice(0, -1); else break;
+    }
+    const href = url.startsWith('www.') ? 'https://' + url : url;
+    out += escapeHtml(text.slice(last, m.index));
+    out += '<a href="' + escapeHtml(href) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(url) + '</a>';
+    out += escapeHtml(m[0].slice(url.length));
+    last = m.index + m[0].length;
+  }
+  out += escapeHtml(text.slice(last));
+  return out;
+}
+
 function renderMessage(m) {
   const row = document.createElement('div');
   row.className = 'msg' + (m.type === 'action' ? ' action' : '') + (m.direction === 'out' ? ' out' : '') + (SYS_TYPES.has(m.type) ? ' sys' : '');
@@ -78,7 +119,10 @@ function renderMessage(m) {
   // and the stored row keeps the role its author had when it arrived.
   // system lines stay plain: they describe the change itself.
   const prefix = (m.direction !== 'out' && !SYS_TYPES.has(m.type) && m.prefix) ? m.prefix : '';
-  body.textContent = m.type === 'action' ? `* ${prefix}${m.nick} ${m.text}` : m.text;
+  // linkified, not plain text: urls in the message become tappable
+  // anchors that open in a new tab. linkifyText escapes everything
+  // first, so this innerHTML carries no markup from the message itself.
+  body.innerHTML = linkifyText(m.type === 'action' ? `* ${prefix}${m.nick} ${m.text}` : m.text);
 
   if (prefix) {
     const pre = document.createElement('span');
