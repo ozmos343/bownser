@@ -1,5 +1,5 @@
 // GET /api/bouncer/upload-token — mint a short-lived upload token for the
-// up-service (POST https://up.casuconsulto.click:8443/upload, multipart
+// up-service (POST https://up.casuconsulto.click/upload, multipart
 // {file, token}). ui session only: the token is a capability, and only a
 // logged-in ui session may mint one. the token format is the up-service's
 // contract, not ours: compact json {"exp": <unix seconds, now + 600>},
@@ -13,7 +13,7 @@
 const crypto = require('crypto');
 const lib = require('./_lib');
 
-const UPLOAD_URL = 'https://up.casuconsulto.click:8443/upload';
+const UPLOAD_URL = 'https://up.casuconsulto.click/upload';
 const TOKEN_TTL_S = 600;
 
 module.exports = async (req, res) => {

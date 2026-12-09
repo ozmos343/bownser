@@ -188,7 +188,7 @@ curl -s -b cookies.txt https://casuconsulto.click/api/bouncer/status
 ```sh
 curl -s -b cookies.txt https://casuconsulto.click/api/bouncer/upload-token
 # -> { "ok": true, "token": "<payload_b64>.<sig_b64>",
-#      "uploadUrl": "https://up.casuconsulto.click:8443/upload", "expiresIn": 600 }
+#      "uploadUrl": "https://up.casuconsulto.click/upload", "expiresIn": 600 }
 # 401 without a ui session; 503 when UPLOAD_TOKEN_SECRET is unset (never
 # mints unsigned). the token is the up-service's contract: compact json
 # {"exp": <unix seconds, now + 600>} base64url, no padding, hmac-sha256
@@ -197,34 +197,38 @@ curl -s -b cookies.txt https://casuconsulto.click/api/bouncer/upload-token
 # expired token.
 ```
 
-## image + audio uploads
+## image + audio + text + json uploads
 
 the ui never uploads to vercel: it mints a token, posts the file
 straight to the up-service, then sends the result as one chat message.
 
 ```
 browser --GET--> /api/bouncer/upload-token   (ui session, 10-min token)
-browser --POST-> https://up.casuconsulto.click:8443/upload
-                 multipart {file, token}   (images 10mb, audio 50mb)
+browser --POST-> https://up.casuconsulto.click/upload
+                 multipart {file, token}
+                 (images 10mb, audio 50mb, text/json 5mb)
 browser --POST-> /api/bouncer/send  "<url> — <description>"
                  (just the url when description is null — always,
-                 for audio, which the service does not describe)
+                 for audio/text/json, which the service does not describe)
 ```
 
 the up-service is a small fastapi app on the cloudzy box
-(`up.service`, `127.0.0.1:8005`, caddy at
-`up.casuconsulto.click:8443` — the `:8443` is in the url because port
-443 on that box is sshd). repo `/srv/projects/up`, local-only git, not
-pushed to github. it magic-byte-sniffs the image (jpeg, png, webp,
-gif, heic — never the filename), stores it as-is at
-`files/<16-hex-id>.<ext>` with a `<id>.json` sidecar, and describes it
-in one sentence via the 343 harness — a describe failure never fails
-the upload, `description` just comes back null. `GET /<id>.<ext>`
-serves the file, `GET /<id>.json` the sidecar, `GET /health` is
-`{"ok": true}`. the shared secret `UPLOAD_TOKEN_SECRET` lives in
-`/srv/projects/up/up.env` on the box (600, oz-owned) and as a secret
-env var on the vercel project — the same value both sides, set once,
-never printed anywhere.
+(`up.service`, `127.0.0.1:8005`, caddy at `up.casuconsulto.click` on
+443 — no port in the url since dec 9, 2026, when sshd was moved to
+22-only and caddy took 443). repo `/srv/projects/up`, local-only git,
+not pushed to github. it sniffs the content (images jpeg/png/webp/
+gif/heic by magic bytes, audio mp3/wav/flac/ogg/m4a/opus the same,
+text as utf-8, json as valid json — never the filename), stores it
+as-is at `files/<16-hex-id>.<ext>` with a `<id>.meta.json` sidecar,
+and describes images in one sentence via the 343 harness — a describe
+failure never fails the upload, `description` just comes back null.
+serving is one path per modality, no extension in the url:
+`GET /img/<id>`, `/audio/<id>`, `/txt/<id>`, `/json/<id>` (the old
+`GET /<id>.<ext>` shape still works); `GET /<id>.json` the sidecar,
+`GET /health` is `{"ok": true}`. the shared secret
+`UPLOAD_TOKEN_SECRET` lives in `/srv/projects/up/up.env` on the box
+(600, oz-owned) and as a secret env var on the vercel project — the
+same value both sides, set once, never printed anywhere.
 
 the ui flow (hardchats/app.js): 📎 opens a hidden `<input
 type="file" accept="image/*,audio/*" multiple>`; dropping a file on
@@ -233,8 +237,9 @@ so it works at phone width), and so does pasting one — ctrl+v on
 desktop, paste from the clipboard on mobile, both read
 `clipboardData` items. none of that sends anything: pick / drop /
 paste only *stages* the file on the composer, with a small preview —
-a thumbnail for images, a filename chip for audio — and an × on each
-to drop it before sending. send (enter, or the send button) uploads
+a thumbnail for images, a filename chip for audio and text files —
+and an × on each to drop it before sending. send (enter, or the send
+button) uploads
 the staged files one at a time, in order, one message per file,
 after any typed text. a clipboard with no file in it is a plain text
 paste and is never intercepted. the status line shows `uploading…`

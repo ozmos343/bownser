@@ -463,8 +463,8 @@ composer.addEventListener('submit', async (e) => {
 });
 
 // -------------------------------------------------------- file upload ---
-// pick (📎), drop, or paste stages an image or audio file on the
-// composer with a preview — nothing sends until send is hit. then,
+// pick (📎), drop, or paste stages an image, audio, text or json file
+// on the composer with a preview — nothing sends until send is hit. then,
 // per file: GET /api/bouncer/upload-token -> POST the file to the
 // up-service as multipart {file, token} -> on success, send ONE
 // message via the existing /send: "<url> — <description>" for images,
@@ -484,9 +484,8 @@ function setUploadStatus(text) {
 async function uploadFile(file) {
   if (!current) { setUploadStatus('upload: pick a channel first.'); return false; }
   const isImage = file && file.type && file.type.startsWith('image/');
-  const isAudio = file && file.type && file.type.startsWith('audio/');
-  if (!isImage && !isAudio) {
-    setUploadStatus('upload: only images and audio — jpeg, png, webp, gif, heic, mp3, wav, ogg, m4a.');
+  if (!isImage && !isUploadable(file)) {
+    setUploadStatus('upload: only images, audio, text and json — jpeg, png, webp, gif, heic, mp3, wav, ogg, m4a, txt, json.');
     return false;
   }
   if (uploadBusy) return false;
@@ -543,7 +542,14 @@ async function uploadFile(file) {
 // by accident. × drops one before sending; switching channel or
 // logging out drops them all.
 function isUploadable(file) {
-  return file && file.type && (file.type.startsWith('image/') || file.type.startsWith('audio/'));
+  if (!file) return false;
+  const t = file.type || '';
+  if (t.startsWith('image/') || t.startsWith('audio/')) return true;
+  if (t === 'text/plain' || t === 'application/json') return true;
+  // some systems report no type for .txt/.json — the up-service
+  // re-validates by content anyway, so the extension is enough here.
+  if (!t && /\.(txt|json)$/i.test(file.name || '')) return true;
+  return false;
 }
 
 function attachFiles(files) {
@@ -553,7 +559,7 @@ function attachFiles(files) {
     const url = file.type.startsWith('image/') ? URL.createObjectURL(file) : null;
     pendingFiles.push({ file, url });
   }
-  if (rejected) setUploadStatus('upload: only images and audio — jpeg, png, webp, gif, heic, mp3, wav, ogg, m4a.');
+  if (rejected) setUploadStatus('upload: only images, audio, text and json — jpeg, png, webp, gif, heic, mp3, wav, ogg, m4a, txt, json.');
   renderPreview();
   msgInput.focus();
 }
@@ -585,8 +591,9 @@ function renderPreview() {
       item.appendChild(img);
     } else {
       const chip = document.createElement('span');
-      chip.className = 'preview-audio';
-      chip.textContent = '♪ ' + (entry.file.name || 'audio file');
+      chip.className = 'preview-file';
+      const isAudio = entry.file.type && entry.file.type.startsWith('audio/');
+      chip.textContent = (isAudio ? '♪ ' : '') + (entry.file.name || (isAudio ? 'audio file' : 'text file'));
       item.appendChild(chip);
     }
     const x = document.createElement('button');
@@ -665,7 +672,7 @@ document.addEventListener('paste', async (e) => {
   for (const item of items) {
     if (item.kind !== 'file') continue;
     const f = item.getAsFile();
-    if (f && f.type && (f.type.startsWith('image/') || f.type.startsWith('audio/'))) files.push(f);
+    if (f && isUploadable(f)) files.push(f);
   }
   if (!files.length) return; // plain text paste: leave it alone
   e.preventDefault();
