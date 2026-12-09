@@ -73,9 +73,21 @@ function renderMessage(m) {
   if (m.direction !== 'out' && !SYS_TYPES.has(m.type)) nick.style.color = nickColor(m.nick);
   const body = document.createElement('span');
   body.className = 'body';
-  body.textContent = m.type === 'action' ? `* ${m.nick} ${m.text}` : m.text;
+  // the role prefix is stamped on the row by the daemon at receipt, so
+  // a message from an op reads @oz — parity with a normal irc client,
+  // and the stored row keeps the role its author had when it arrived.
+  // system lines stay plain: they describe the change itself.
+  const prefix = (m.direction !== 'out' && !SYS_TYPES.has(m.type) && m.prefix) ? m.prefix : '';
+  body.textContent = m.type === 'action' ? `* ${prefix}${m.nick} ${m.text}` : m.text;
 
-  row.append(ts, nick, body);
+  if (prefix) {
+    const pre = document.createElement('span');
+    pre.className = 'mprefix tier-' + (MODE_TIER[prefix] || 'plain');
+    pre.textContent = prefix;
+    row.append(ts, pre, nick, body);
+  } else {
+    row.append(ts, nick, body);
+  }
   return row;
 }
 
@@ -261,9 +273,17 @@ async function poll() {
 function startPolling() {
   stopPolling();
   const tick = async () => {
-    await poll();
-    await pollUsers();
-    pollTimer = setTimeout(tick, document.hidden ? POLL_HIDDEN_MS : POLL_VISIBLE_MS);
+    // a single rejected fetch used to kill the loop outright — the
+    // setTimeout below never ran, so the page looked alive (old rows
+    // stay up) while nothing new ever arrived, including the user
+    // list. the next tick is now scheduled no matter what, so a
+    // transient network blip can stale one poll, never the page.
+    try {
+      await poll();
+      await pollUsers();
+    } finally {
+      pollTimer = setTimeout(tick, document.hidden ? POLL_HIDDEN_MS : POLL_VISIBLE_MS);
+    }
   };
   pollTimer = setTimeout(tick, POLL_VISIBLE_MS);
 }

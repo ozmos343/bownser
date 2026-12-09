@@ -216,6 +216,37 @@ class TestDaemonIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[1][0][0]["type"], "mode")
         self.assertEqual(calls[1][1], {"#test_chan": [{"nick": "alice", "modes": "v", "prefix": "+"}]})
 
+    async def test_message_carries_author_prefix_at_receipt(self):
+        # names seed the state: alice is an op, bob is plain
+        names = IrcEvent("id-n", 100.0, "names", "#test_chan", "", "#test_chan", "",
+                         extra={"names": ["@alice", "bob"]})
+        await self.daemon._handle_irc_event(names)
+        end = IrcEvent("id-e", 100.0, "names_end", "#test_chan", "", "#test_chan", "")
+        await self.daemon._handle_irc_event(end)
+        ev1 = IrcEvent("id-1", 101.0, "privmsg", "#test_chan", "alice", "#test_chan", "hello")
+        ev2 = IrcEvent("id-2", 102.0, "privmsg", "#test_chan", "bob", "#test_chan", "hi")
+        await self.daemon._handle_irc_event(ev1)
+        await self.daemon._handle_irc_event(ev2)
+        buffered = list(self.daemon._ingest_buffer)
+        self.assertEqual(buffered[0].get("prefix"), "@")
+        self.assertEqual(buffered[1].get("prefix"), "")
+        # a mode change after the message does not rewrite the row
+        # already stored: the prefix is frozen at receipt.
+        mode = IrcEvent("id-m", 103.0, "mode", "#test_chan", "alice", "#test_chan", "-o alice")
+        await self.daemon._handle_irc_event(mode)
+        self.assertEqual(buffered[0].get("prefix"), "@")
+        ev3 = IrcEvent("id-3", 104.0, "privmsg", "#test_chan", "alice", "#test_chan", "again")
+        await self.daemon._handle_irc_event(ev3)
+        self.assertEqual(list(self.daemon._ingest_buffer)[-1].get("prefix"), "")
+
+    async def test_echo_carries_own_prefix(self):
+        self.daemon.channel_state.add("#test_chan", "test_bouncer", {"o"})
+        msg = OutboundMessage(id="m1", channel="#test_chan", text="hey", kind="privmsg")
+        await self.daemon._handle_outbound_echo(msg, "PRIVMSG #test_chan :hey")
+        echo = list(self.daemon._ingest_buffer)[-1]
+        self.assertEqual(echo.get("nick"), "test_bouncer")
+        self.assertEqual(echo.get("prefix"), "@")
+
     async def test_names_events_update_state_not_log(self):
         calls = []
 

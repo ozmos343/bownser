@@ -113,23 +113,45 @@ class BouncerDaemon:
         """Called whenever the IRC client parses an event."""
         event_dict = event.to_dict()
 
-        # 1. Non-blocking disk NDJSON append (raw line always preserved in cold log)
-        await self.ndjson_logger.log_event(event_dict)
-
-        # 2. Membership state first: every join/part/quit/nick/kick/
+        # 1. Membership state first: every join/part/quit/nick/kick/
         # mode/names event updates the user list, whether or not it
         # also becomes a log line. The nick can change on collision
         # (433), so keep the state's idea of "self" in sync.
         self.channel_state.self_nick = self.irc_client.nick
         if self.channel_state.apply_event(event_dict):
             self._users_dirty = True
+            # one line per membership change, so a mode that doesn't
+            # reach the ui is answerable from the journal alone —
+            # dec 9, 2026: chanserv +o oz went through every layer
+            # and still showed no @, and nothing in the log said why.
+            logger.info(
+                "users %s changed: %s %s %s",
+                event_dict.get("channel") or "-",
+                event_dict.get("type"),
+                event_dict.get("nick") or "",
+                (event_dict.get("text") or "").strip(),
+            )
 
-        # 3. NAMES replies are state only, never log lines: a 353
+        # 2. Role prefix, frozen at receipt: a message from an op
+        # shows @nick the way a normal irc client shows it, even if
+        # the nick is deopped later — the stored row keeps the role
+        # its author had when it arrived. Only chat lines carry one;
+        # system lines (join/part/mode) describe the change itself.
+        if event_dict.get("type") in ("privmsg", "action", "notice"):
+            event_dict["prefix"] = self.channel_state.prefix_for(
+                event_dict.get("channel") or "", event_dict.get("nick") or ""
+            )
+
+        # 3. Non-blocking disk NDJSON append (the enriched event,
+        # prefix included, so the cold log matches what the ui shows).
+        await self.ndjson_logger.log_event(event_dict)
+
+        # 4. NAMES replies are state only, never log lines: a 353
         # carries the whole user list, not a message anyone wrote.
         if event_dict.get("type") in ("names", "names_end"):
             return
 
-        # 4. Route through burst detector & ANSI art reducer before API ingestion
+        # 5. Route through burst detector & ANSI art reducer before API ingestion
         await self.burst_manager.ingest_event(event_dict)
 
     async def _handle_outbound_echo(self, msg: OutboundMessage, line: str):
@@ -146,6 +168,11 @@ class BouncerDaemon:
             "target": msg.channel,
             "text": msg.text,
             "echo": True,
+            # your own sends carry your current role too, so the echo
+            # renders @oz the same as anyone else's op message does.
+            "prefix": self.channel_state.prefix_for(
+                msg.channel, self.irc_client.nick
+            ),
         }
         await self.ndjson_logger.log_event(echo_event)
         async with self._ingest_lock:

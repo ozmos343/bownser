@@ -109,6 +109,20 @@ class ChannelState:
     def channels(self) -> List[str]:
         return sorted(self._channels.keys())
 
+    def prefix_for(self, channel: str, nick: str) -> str:
+        """The role prefix a nick holds in a channel right now, or ''.
+        The daemon stamps this onto each message as it arrives, so the
+        stored row shows the role its author had when it was written —
+        the way a normal irc client shows @nick — even if the nick is
+        deopped later. A nick with no record has no prefix."""
+        users = self._channels.get(channel or "")
+        if not users or not nick:
+            return ""
+        entry = users.get(_key(nick))
+        if not entry:
+            return ""
+        return _prefix(entry["modes"])
+
     def snapshot(self, channel: str) -> List[Dict[str, str]]:
         """One channel's users, ops first, then halfops, voiced, plain, alpha inside each tier."""
         users = self._channels.get(channel, {})

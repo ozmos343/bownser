@@ -140,6 +140,9 @@ class BurstManager:
                 "is_art": True,
                 "burst_count": len(events),
                 "art_reason": reason,
+                # the collapsed block keeps its author's role, like
+                # any other message row does.
+                "prefix": first.get("prefix", ""),
             }
             await self.emit_fn([summary_event])
         elif is_art and len(events) == 1 and is_single_line_art(lines[0]):

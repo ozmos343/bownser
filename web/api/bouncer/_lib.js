@@ -329,7 +329,12 @@ function normalizeEvent(ev) {
   }
   const text = cleanText(ev.text);
   if (text === null) return null;
-  return { id, ts, type, channel, nick, text, direction };
+  // the daemon stamps the author's role at receipt (see channel_state
+  // prefix_for): a message from an op stores '@' with the row, so the
+  // ui renders @nick the way a normal irc client does, even if the nick
+  // is deopped later. anything but one role char is dropped, never stored.
+  const prefix = typeof ev.prefix === 'string' && ev.prefix.length === 1 && '~&@%+'.includes(ev.prefix) ? ev.prefix : '';
+  return { id, ts, type, channel, nick, text, direction, prefix };
 }
 
 function statusOf(raw) {

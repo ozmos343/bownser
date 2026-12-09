@@ -147,6 +147,19 @@ class TestChannelState(unittest.TestCase):
             [u["nick"] for u in st.snapshot("#tcpdirect")], ["alice"]
         )
 
+    def test_prefix_for(self):
+        st = ChannelState()
+        self.assertEqual(st.prefix_for("#c", "alice"), "")
+        st.add("#c", "alice", {"o"})
+        self.assertEqual(st.prefix_for("#c", "alice"), "@")
+        self.assertEqual(st.prefix_for("#c", "ALICE"), "@")
+        st.add("#c", "bob", {"v"})
+        self.assertEqual(st.prefix_for("#c", "bob"), "+")
+        st.add("#c", "carol", {"o", "v"})
+        self.assertEqual(st.prefix_for("#c", "carol"), "@")
+        self.assertEqual(st.prefix_for("#other", "alice"), "")
+        self.assertEqual(st.prefix_for("#c", "nobody"), "")
+
     def test_kick_self_clears_channel(self):
         st = ChannelState(self_nick="oz[bouncer]")
         st.apply_event(ev("join", nick="alice"))

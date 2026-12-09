@@ -103,6 +103,13 @@ system events (`join`/`part`/`quit`/`nick`/`mode`/`kick`) carry an empty
 (`joined`, `left (reason)`, `is now known as <new>`, the mode string,
 `kicked <victim>`), so they land in the log as muted system lines
 instead of being dropped for having no body.
+chat events (`message`/`action`/`notice`) may carry a `prefix` — the
+role the author held when the daemon received the line (`~`/`&`/`@`/`%`/`+`,
+stamped by the daemon from its membership state, frozen at receipt).
+the api keeps a valid one and drops anything else; the ui renders it
+before the nick, tier-coloured like the user list, so a message from an
+op reads `@oz` the way a normal irc client shows it. system lines stay
+plain: they describe the change itself.
 `status.ts` is the heartbeat the ui's online pill reads: fresh within
 60s = online, within 5min = stale, older = offline. every successful
 `ingest` refreshes that timestamp even without a `status` object, so
@@ -120,7 +127,7 @@ modes are irc channel-user modes: `q` owner `~`, `a` admin `&`,
 ```sh
 curl -s -b cookies.txt 'https://casuconsulto.click/api/bouncer/messages?channel=%23chan&limit=100'
 # no channel: { ok, channels, status, messages: [] } (bootstrap + session check)
-# with channel: + { channel, messages: [{ id, ts, type, channel, nick, text, direction }] }
+# with channel: + { channel, messages: [{ id, ts, type, channel, nick, text, direction, prefix }] }
 # &after=<unix-ms> filters by time; &after=<id> returns messages after that id.
 ```
 
@@ -198,7 +205,11 @@ curl -s -b cookies.txt https://casuconsulto.click/api/bouncer/status
   a multiline send goes out as one message per line, one optimistic
   pending row per line, until each line's daemon echo arrives.
 - polling: ~1750ms while the tab is visible, 10s while hidden,
-  plus an immediate poll when the tab comes back.
+  plus an immediate poll when the tab comes back. the next tick is
+  scheduled in a `finally`, so one rejected fetch can stale a single
+  poll but never kills the loop — before dec 9, 2026 a lone network
+  blip stopped all polling silently while the page kept looking alive,
+  which is how a user list went stale for minutes with no error shown.
 
 ## deliberate choices
 
