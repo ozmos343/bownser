@@ -149,6 +149,17 @@ code { font-family: var(--mono); color: var(--amber); font-size: 12px; }
   font-family: var(--sans); font-size: 14px; line-height: 1.4; max-height: 132px;
 }
 .composer textarea:focus { outline: 2px solid var(--green); outline-offset: 1px; }
+/* the attach button: ghost-shaped, not the green send block — it is a
+   secondary action. padding keeps the tap target phone-sized. */
+.attach {
+  background: transparent; color: var(--muted);
+  border: 1px solid var(--line); font-weight: 400; padding: 8px 11px;
+  align-self: center;
+}
+.attach:hover { color: var(--text); border-color: var(--muted); }
+/* drag-over highlight on the whole chat panel (log + composer). */
+.chat.dragover { outline: 2px dashed var(--green); outline-offset: -2px; }
+.chat.dragover .log { background: rgba(57, 255, 106, .04); }
 .foot { color: var(--muted); font-size: 11.5px; padding: 0 12px 10px; margin: 0; }
 
 /* users — the live membership list, replaced wholesale from /users

@@ -32,6 +32,8 @@ web/
                          daemon bearer), _messages (GET messages + users),
                          _send (POST send), _outbox (GET outbox, daemon),
                          _ack (POST ack, daemon), _status (GET status),
+                         _upload-token (GET upload-token, mints a token
+                         for the up-service — see image uploads below),
                          _push-config / _push-subscribe / _push-unsubscribe
                          (web push; /push/test was removed dec 9, 2026)
   scripts/outbox-poller.mjs   daemon-side sketch: peek, send, ack
@@ -60,6 +62,7 @@ web/
    | `BOUNCER_UI_PASSCODE_HASH` | sha256 hex of the ui passcode (preferred) |
    | `BOUNCER_UI_PASSCODE` | plaintext passcode (fallback if no hash set) |
    | `BOUNCER_UI_SECRET` | hmac secret signing session cookies (falls back to the passcode hash) |
+   | `UPLOAD_TOKEN_SECRET` | shared secret with the up-service, signs upload tokens (see image uploads) |
 3. **deploy.** two shapes, same files:
    - *standalone test:* deploy this folder as its own vercel project
      (`vercel deploy --prod` from a temp copy, per the usual cli flow).
@@ -181,6 +184,65 @@ curl -s -b cookies.txt https://casuconsulto.click/api/bouncer/status
 # -> { "ok": true, "channels": ["#chan"], "status": { nick, server, ts, ageMs, online, stale, state } }
 ```
 
+### GET /api/bouncer/upload-token — ui session
+```sh
+curl -s -b cookies.txt https://casuconsulto.click/api/bouncer/upload-token
+# -> { "ok": true, "token": "<payload_b64>.<sig_b64>",
+#      "uploadUrl": "https://up.casuconsulto.click:8443/upload", "expiresIn": 600 }
+# 401 without a ui session; 503 when UPLOAD_TOKEN_SECRET is unset (never
+# mints unsigned). the token is the up-service's contract: compact json
+# {"exp": <unix seconds, now + 600>} base64url, no padding, hmac-sha256
+# over the payload with the shared secret, base64url, no padding. the
+# service verifies signature + expiry itself and answers 401 to a bad or
+# expired token.
+```
+
+## image uploads
+
+the ui never uploads to vercel: it mints a token, posts the file
+straight to the up-service, then sends the result as one chat message.
+
+```
+browser --GET--> /api/bouncer/upload-token   (ui session, 10-min token)
+browser --POST-> https://up.casuconsulto.click:8443/upload
+                 multipart {file, token}   (images only, max 10mb)
+browser --POST-> /api/bouncer/send  "<url> — <description>"
+                 (just the url when description is null)
+```
+
+the up-service is a small fastapi app on the cloudzy box
+(`up.service`, `127.0.0.1:8005`, caddy at
+`up.casuconsulto.click:8443` — the `:8443` is in the url because port
+443 on that box is sshd). repo `/srv/projects/up`, local-only git, not
+pushed to github. it magic-byte-sniffs the image (jpeg, png, webp,
+gif, heic — never the filename), stores it as-is at
+`files/<16-hex-id>.<ext>` with a `<id>.json` sidecar, and describes it
+in one sentence via the 343 harness — a describe failure never fails
+the upload, `description` just comes back null. `GET /<id>.<ext>`
+serves the file, `GET /<id>.json` the sidecar, `GET /health` is
+`{"ok": true}`. the shared secret `UPLOAD_TOKEN_SECRET` lives in
+`/srv/projects/up/up.env` on the box (600, oz-owned) and as a secret
+env var on the vercel project — the same value both sides, set once,
+never printed anywhere.
+
+the ui flow (hardchats/app.js): 📎 before the send button opens a
+hidden `<input type="file" accept="image/*">`; dropping an image on
+the log / composer works too (the whole chat panel is the drop zone,
+so it works at phone width). the status line shows `uploading…` then
+`describing…` while it runs; any failure shows a plain error there
+and nothing is sent. the sent url linkifies via the existing
+`linkifyText`, and the send api / daemon are untouched — the image
+post is an ordinary `/send` message, one line, optimistic pending row
+until the daemon echo arrives.
+
+caveats, dec 9, 2026: dns for `up.casuconsulto.click` does not exist
+yet, so the upload url does not resolve until it lands — the token
+step and the send step work regardless. the up-service also sends no
+cors headers as of dec 9, so a browser at `casuconsulto.click`
+cannot read its cross-origin upload response until that is added on
+the service side; the token minting and the message send are
+same-origin and unaffected.
+
 ## kv data model
 
 | key | type | contents |
@@ -210,6 +272,12 @@ curl -s -b cookies.txt https://casuconsulto.click/api/bouncer/status
   `/me <action>`, `/join #chan`, `/part` (single-line only).
   a multiline send goes out as one message per line, one optimistic
   pending row per line, until each line's daemon echo arrives.
+- image upload: 📎 before the send button, or drop an image on the
+  log / composer (whole chat panel is the drop zone, phone-width
+  included). token -> upload -> one `<url> — <description>` message
+  via the existing send api; `uploading…` / `describing…` in the
+  status line, plain error there on failure, nothing sent. see
+  image uploads above.
 - links in messages are linkified in the ui (http(s):// and www.),
   opening in a new tab (`target="_blank"` + `rel="noopener"`); the
   text is html-escaped first, so a message can never inject markup.

@@ -52,15 +52,17 @@
       </form>
     </aside>
 
-    <section class="chat">
+    <section class="chat" id="chatPanel">
       <div id="log" class="log" aria-live="polite"></div>
       <div id="emptyState" class="empty">no messages yet — the daemon posts here as they arrive.</div>
       <form id="composer" class="composer">
         <span id="chanLabel" class="chan-label">#—</span>
         <textarea id="msgInput" rows="1" placeholder="message…  /me does a thing · /join #chan" autocomplete="off" maxlength="10000"></textarea>
+        <button id="attachBtn" class="attach" type="button" aria-label="attach image" title="attach image">📎</button>
+        <input id="fileInput" type="file" accept="image/*" hidden>
         <button type="submit">send</button>
       </form>
-      <p class="foot">enter sends · shift+enter adds a line — a multiline message goes out as one message per line. polling every ~1.75s while this tab is visible, every 10s when hidden. history is the last 500 messages per channel.</p>
+      <p class="foot">enter sends · shift+enter adds a line — a multiline message goes out as one message per line. polling every ~1.75s while this tab is visible, every 10s when hidden. history is the last 500 messages per channel. 📎 attaches an image, or drop one on the log — it uploads, gets described in one sentence, and posts as a link.</p>
       <p id="pushStatus" class="foot push-status" hidden></p>
     </section>
 

@@ -14,6 +14,7 @@ const channelList = $('channelList'), logEl = $('log'), emptyState = $('emptySta
 const userList = $('userList'), userCount = $('userCount'), userMeta = $('userMeta'), userEmpty = $('userEmpty');
 const usersPanel = $('usersPanel'), usersToggle = $('usersToggle');
 const composer = $('composer'), msgInput = $('msgInput'), chanLabel = $('chanLabel');
+const chatPanel = $('chatPanel'), attachBtn = $('attachBtn'), fileInput = $('fileInput');
 const joinForm = $('joinForm'), joinInput = $('joinInput');
 const statusPill = $('statusPill'), statusMeta = $('statusMeta'), logoutBtn = $('logoutBtn');
 const refreshBtn = $('refreshBtn');
@@ -27,6 +28,7 @@ let seenIds = new Set();
 let pending = [];            // optimistic own messages awaiting the daemon echo
 let pollTimer = null;
 let authed = false;
+let uploadBusy = false;     // an image upload is in flight — the status line is its, not push's
 let selfNick = null;         // daemon nick, from the status pill — "you" in the user list
 let usersUpdatedAt = null;   // ts of the user-list snapshot currently shown
 // channel a notification tap (or a ?channel= link) asked for, applied
@@ -450,6 +452,107 @@ composer.addEventListener('submit', async (e) => {
   }
 });
 
+// ------------------------------------------------------- image upload ---
+// pick (📎) or drop an image -> GET /api/bouncer/upload-token -> POST the
+// file to the up-service as multipart {file, token} -> on success, send
+// ONE message via the existing /send: "<url> — <description>", or just
+// the url when the service had no description (describe is a bonus
+// there, never a blocker — the upload still succeeds and the message
+// still goes out). the sent url linkifies via linkifyText, same as any
+// pasted link. on any failure the status line says so in plain text
+// and nothing is sent. the send api and the daemon are untouched.
+// two things outside this file gate the flow end to end: dns for
+// up.casuconsulto.click does not exist yet, and the up-service sends
+// no cors headers, so a browser at casuconsulto.click cannot read its
+// response until that lands — the token step and the send step work
+// regardless; only the cross-origin upload read is blocked.
+
+function setUploadStatus(text) {
+  pushStatus.hidden = false;
+  pushStatus.textContent = text;
+}
+
+async function uploadImage(file) {
+  if (!current) { setUploadStatus('upload: pick a channel first.'); return; }
+  if (!file || !file.type || !file.type.startsWith('image/')) {
+    setUploadStatus('upload: only images — jpeg, png, webp, gif, heic.');
+    return;
+  }
+  if (uploadBusy) return;
+  uploadBusy = true;
+  try {
+    setUploadStatus('uploading…');
+    const { res, data } = await api('/upload-token');
+    if (res.status === 401) { showLogin(); return; }
+    if (!res.ok || !data || !data.ok || !data.token || !data.uploadUrl) {
+      throw new Error((data && data.error) || ('token failed: ' + res.status));
+    }
+    const form = new FormData();
+    form.append('file', file);
+    form.append('token', data.token);
+    setUploadStatus('describing…');
+    const upRes = await fetch(data.uploadUrl, { method: 'POST', body: form });
+    let upData = null;
+    try { upData = await upRes.json(); } catch { /* non-json body */ }
+    if (!upRes.ok || !upData || !upData.ok || !upData.url) {
+      const detail = upData && (upData.detail || upData.error);
+      throw new Error(detail || ('upload failed: ' + upRes.status));
+    }
+    const text = upData.description ? upData.url + ' — ' + upData.description : upData.url;
+    const sent = await api('/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: current, text, kind: 'message' }),
+    });
+    if (sent.res.status === 401) { showLogin(); return; }
+    if (!sent.res.ok || !sent.data || !sent.data.ok) {
+      throw new Error('send failed: ' + (sent.data && sent.data.error ? sent.data.error : sent.res.status));
+    }
+    const optimistic = { id: 'local-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8), ts: Date.now(), channel: current, text, kind: 'message' };
+    pending.push(optimistic);
+    renderPending(optimistic);
+    // the status line goes back to push only once the upload is no
+    // longer busy — refreshPushUi skips while uploadBusy is set.
+    uploadBusy = false;
+    await refreshPushUi();
+  } catch (e) {
+    setUploadStatus('upload failed: ' + (e && e.message ? e.message : 'unknown error'));
+  } finally {
+    uploadBusy = false;
+  }
+}
+
+attachBtn.addEventListener('click', () => fileInput.click());
+
+fileInput.addEventListener('change', () => {
+  const file = fileInput.files && fileInput.files[0];
+  fileInput.value = '';
+  if (file) uploadImage(file);
+});
+
+// drag and drop onto the log / composer, not just the picker: the
+// drop target is the whole chat panel, so it works at phone width too
+// (a phone files app can drag an image onto the page). the highlight
+// is the only visual change; dropping anywhere else on the page does
+// nothing, so a stray drop never navigates away.
+chatPanel.addEventListener('dragenter', (e) => {
+  e.preventDefault();
+  chatPanel.classList.add('dragover');
+});
+chatPanel.addEventListener('dragover', (e) => {
+  e.preventDefault();
+  chatPanel.classList.add('dragover');
+});
+chatPanel.addEventListener('dragleave', (e) => {
+  if (e.target === chatPanel || !chatPanel.contains(e.relatedTarget)) chatPanel.classList.remove('dragover');
+});
+chatPanel.addEventListener('drop', (e) => {
+  e.preventDefault();
+  chatPanel.classList.remove('dragover');
+  const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+  if (file) uploadImage(file);
+});
+
 usersToggle.addEventListener('click', () => {
   const collapsed = usersPanel.classList.toggle('collapsed');
   usersToggle.setAttribute('aria-expanded', String(!collapsed));
@@ -548,6 +651,7 @@ async function readLastPush() {
 }
 
 async function refreshPushUi() {
+  if (uploadBusy) return; // the status line belongs to the upload right now
   if (!pushSupported) {
     pushBtn.hidden = true;
     pushStatus.hidden = false;
