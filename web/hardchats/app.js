@@ -16,6 +16,7 @@ const usersPanel = $('usersPanel'), usersToggle = $('usersToggle');
 const composer = $('composer'), msgInput = $('msgInput'), chanLabel = $('chanLabel');
 const joinForm = $('joinForm'), joinInput = $('joinInput');
 const statusPill = $('statusPill'), statusMeta = $('statusMeta'), logoutBtn = $('logoutBtn');
+const refreshBtn = $('refreshBtn');
 const pushBtn = $('pushBtn'), pushStatus = $('pushStatus');
 
 let channels = [];
@@ -485,6 +486,12 @@ logoutBtn.addEventListener('click', async () => {
   await api('/auth', { method: 'DELETE' });
   showLogin();
 });
+
+// a full page reload, for the home-screen web app, which has no
+// browser chrome and therefore no refresh button of its own. a real
+// reload, not a re-poll: it restarts the poll loop and re-fetches
+// everything, which is the point when the page has gone stale.
+refreshBtn.addEventListener('click', () => location.reload());
 
 // ------------------------------------------------------------ web push ---
 // web push (not the in-page Notification api — that one dies with the tab).

@@ -63,6 +63,15 @@ button.ghost {
   border: 1px solid var(--line); font-weight: 400; padding: 4px 10px;
 }
 button.ghost:hover { color: var(--text); border-color: var(--muted); }
+/* the refresh control: deliberately not button-shaped — a small muted
+   glyph at the far end of the header, out of the way. the padding
+   keeps the tap target phone-sized even though the glyph is tiny. */
+.refresh {
+  background: none; border: 0; padding: 6px 8px; margin: 0;
+  color: var(--muted); font-size: 16px; line-height: 1; cursor: pointer;
+  font-family: var(--mono);
+}
+.refresh:hover, .refresh:focus-visible { color: var(--text); outline: none; }
 input {
   background: var(--pane2); color: var(--text);
   border: 1px solid var(--line); border-radius: 4px; padding: 8px 10px;
