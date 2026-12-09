@@ -18,10 +18,14 @@ HUB="$HOME/workspace/vercel-apps/projects-hub"
 mkdir -p "$HUB/hardchats" "$HUB/api/bouncer"
 # the whole hardchats dir, not a named file list: the old list (index +
 # app + style only) silently left sw.js / manifest / icons stale in the
-# hub after they changed in bownser. same for the api: the push/ subdir
-# rides along too.
+# hub after they changed in bownser. same for the api: the bouncer is
+# one function (router.js) plus _-prefixed handler modules, so copy the
+# whole dir — and delete the old per-route files and the push/ subdir
+# from the hub first, or a renamed/removed handler keeps answering
+# (and counting as a function) after it was deleted here.
+rm -f "$HUB/api/bouncer/"{ack,auth,ingest,messages,outbox,send,status}.js
+rm -rf "$HUB/api/bouncer/push"
 cp "$HERE/hardchats/"* "$HUB/hardchats/"
 cp "$HERE/api/bouncer/"*.js "$HUB/api/bouncer/"
-[ -d "$HERE/api/bouncer/push" ] && mkdir -p "$HUB/api/bouncer/push" && cp "$HERE/api/bouncer/push/"*.js "$HUB/api/bouncer/push/"
 echo "copied hardchats/ + api/bouncer/ into $HUB"
 ls "$HUB/hardchats" "$HUB/api/bouncer"

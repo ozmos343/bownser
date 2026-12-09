@@ -24,14 +24,16 @@ web/
   hardchats/app.js       login, channels, polling log, composer
   hardchats/style.css    direction 04: true black, phosphor green + amber
   api/bouncer/_lib.js  kv rest client, auth, validation (not a route)
-  api/bouncer/auth.js     POST /api/bouncer/auth        (ui login, sets cookie)
-  api/bouncer/ingest.js   POST /api/bouncer/ingest      (daemon bearer)
-  api/bouncer/messages.js GET  /api/bouncer/messages    (ui session)
-                               GET  /api/bouncer/users (rewrite -> messages?users=1, see below)
-  api/bouncer/send.js     POST /api/bouncer/send        (ui session)
-  api/bouncer/outbox.js   GET  /api/bouncer/outbox      (daemon bearer)
-  api/bouncer/ack.js      POST /api/bouncer/ack         (daemon bearer)
-  api/bouncer/status.js   GET  /api/bouncer/status      (ui session, cheap poll)
+  api/bouncer/router.js  the single bouncer function: every /api/bouncer/*
+                         url rewrites here with ?route=<name> (see below)
+  api/bouncer/_*.js      one handler module per route, _-prefixed so
+                         vercel does not make functions out of them:
+                         _auth (POST auth, ui login), _ingest (POST ingest,
+                         daemon bearer), _messages (GET messages + users),
+                         _send (POST send), _outbox (GET outbox, daemon),
+                         _ack (POST ack, daemon), _status (GET status),
+                         _push-config / _push-subscribe / _push-unsubscribe
+                         (web push; /push/test was removed dec 9, 2026)
   scripts/outbox-poller.mjs   daemon-side sketch: peek, send, ack
   scripts/merge-into-hub.sh   copy hardchats/ + api/ into projects-hub
   .env.example  vercel.json  package.json (zero dependencies)
@@ -139,10 +141,14 @@ curl -s -b cookies.txt 'https://casuconsulto.click/api/bouncer/users?channel=%23
 # is history, this is current state. the ui replaces its whole list
 # from each response, so it always shows the daemon's last snapshot.
 # an unknown channel (or one with no snapshot yet) returns an empty list.
-# plumbing note: /users is a vercel rewrite to /api/bouncer/messages?users=1,
-# not its own function file — the hub is on vercel's hobby plan, capped at
-# 12 serverless functions, and a 13th file fails the whole deploy. the url
-# stays separate; only the handler is shared (see messages.js).
+# plumbing note: the whole bouncer api is one serverless function
+# (router.js). every /api/bouncer/* url is a vercel rewrite to
+# /api/bouncer/router?route=<name> (see vercel.json) — /users goes to
+# ?route=messages&users=1. the hub is on vercel's hobby plan, capped at
+# 12 serverless functions, and the bouncer alone used to be 11 files;
+# the rewrite keeps the public urls stable while the function count
+# stays at 1. the handlers are _-prefixed modules in the same dir,
+# which vercel does not count as functions (same convention as _lib.js).
 ```
 
 ### POST /api/bouncer/send — ui session

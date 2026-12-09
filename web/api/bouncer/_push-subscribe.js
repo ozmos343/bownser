@@ -3,8 +3,8 @@
 // pushManager.subscribe(): { endpoint, keys: { p256dh, auth } }.
 // stored in the bouncer:push:subs set; re-subscribing the same endpoint is
 // a no-op (a set, not a list).
-const lib = require('../_lib');
-const push = require('../_push');
+const lib = require('./_lib');
+const push = require('./_push');
 
 module.exports = async (req, res) => {
   if (req.method !== 'POST') {

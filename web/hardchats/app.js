@@ -16,7 +16,7 @@ const usersPanel = $('usersPanel'), usersToggle = $('usersToggle');
 const composer = $('composer'), msgInput = $('msgInput'), chanLabel = $('chanLabel');
 const joinForm = $('joinForm'), joinInput = $('joinInput');
 const statusPill = $('statusPill'), statusMeta = $('statusMeta'), logoutBtn = $('logoutBtn');
-const pushBtn = $('pushBtn'), pushTestBtn = $('pushTestBtn'), pushStatus = $('pushStatus');
+const pushBtn = $('pushBtn'), pushStatus = $('pushStatus');
 
 let channels = [];
 let current = null;          // current channel name
@@ -221,7 +221,6 @@ function showLogin() {
   appView.hidden = true;
   logoutBtn.hidden = true;
   pushBtn.hidden = true;
-  pushTestBtn.hidden = true;
   pushStatus.hidden = true;
   stopPolling();
   passcodeInput.focus();
@@ -500,7 +499,6 @@ async function readLastPush() {
 async function refreshPushUi() {
   if (!pushSupported) {
     pushBtn.hidden = true;
-    pushTestBtn.hidden = true;
     pushStatus.hidden = false;
     pushStatus.textContent = isIos
       ? 'push: this browser can’t do web push — on iphone, open hardchats from the home-screen app (safari → share → add to home screen, ios 16.4+).'
@@ -510,7 +508,7 @@ async function refreshPushUi() {
   pushStatus.hidden = false;
   try {
     pushReg = pushReg || await navigator.serviceWorker.getRegistration('/hardchats/');
-    if (!pushReg) { pushBtn.hidden = true; pushTestBtn.hidden = true; pushStatus.textContent = 'push: service worker isn’t registered yet — reload once.'; return; }
+    if (!pushReg) { pushBtn.hidden = true; pushStatus.textContent = 'push: service worker isn’t registered yet — reload once.'; return; }
     const sub = await pushReg.pushManager.getSubscription();
     const last = await readLastPush();
     const lastBit = last ? ` · last push ${fmtTime(last.ts)}` : ' · no pushes received yet';
@@ -518,7 +516,6 @@ async function refreshPushUi() {
       pushBtn.hidden = false;
       pushBtn.disabled = true;
       pushBtn.textContent = 'notifications blocked';
-      pushTestBtn.hidden = true;
       pushStatus.textContent = 'push: blocked — allow notifications for this site in the browser / system settings, then reload.';
       return;
     }
@@ -526,19 +523,16 @@ async function refreshPushUi() {
     if (sub) {
       pushBtn.hidden = false;
       pushBtn.textContent = 'notifications on ✓';
-      pushTestBtn.hidden = false;
       pushStatus.textContent = 'push: on — every chat message notifies this device.' + lastBit;
     } else {
       pushBtn.hidden = false;
       pushBtn.textContent = 'enable notifications';
-      pushTestBtn.hidden = true;
       pushStatus.textContent = (isIos && !isStandalone)
         ? 'push: off — on iphone, open hardchats from the home-screen icon to subscribe (a safari tab can’t receive pushes in the background).'
         : 'push: off — every chat message will notify this device once enabled.' + lastBit;
     }
   } catch {
     pushBtn.hidden = true;
-    pushTestBtn.hidden = true;
     pushStatus.textContent = 'push: couldn’t check the subscription — reload and try again.';
   }
 }
@@ -593,22 +587,6 @@ pushBtn.addEventListener('click', async () => {
   }
 });
 
-pushTestBtn.addEventListener('click', async () => {
-  pushTestBtn.disabled = true;
-  try {
-    const { res, data } = await api('/push/test', { method: 'POST' });
-    if (!res.ok || !data || !data.ok) throw new Error(data && data.error ? data.error : `http ${res.status}`);
-    const accepted = (data.results || []).filter((r) => r.ok).map((r) => `${r.host} ${r.status}`).join(', ');
-    pushStatus.textContent = data.sent
-      ? `push: test sent — accepted by ${accepted || data.sent + ' push service(s)'}. it should arrive in a moment.`
-      : 'push: test sent, but no push service accepted it — check the subscription and try again.';
-    setTimeout(refreshPushUi, 8000); // the receipt lands in indexeddb; re-read it
-  } catch (e) {
-    pushStatus.textContent = 'push: test failed (' + (e && e.message ? e.message : 'unknown error') + ').';
-  } finally {
-    pushTestBtn.disabled = false;
-  }
-});
 
 document.addEventListener('visibilitychange', () => {
   // the service worker logs each received push to indexeddb; re-read it

@@ -3,8 +3,8 @@
 // that endpoint. the browser also unsubscribes locally first; this is the
 // server side of the same action, so a stale subscription can't keep
 // receiving pushes after the user turned them off.
-const lib = require('../_lib');
-const push = require('../_push');
+const lib = require('./_lib');
+const push = require('./_push');
 
 module.exports = async (req, res) => {
   if (req.method !== 'POST') {

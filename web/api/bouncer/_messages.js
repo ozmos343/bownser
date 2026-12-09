@@ -6,11 +6,11 @@
 // messages after that id in list order. limit defaults to 100, max 200.
 //
 // ?users=1 is the user-list branch, reached through the /api/bouncer/users
-// rewrite (see vercel.json): the log is history, the user list is current
-// state, and it lives at its own url — but the hub is on vercel's hobby
-// plan, capped at 12 serverless functions, and a 13th file (a standalone
-// users.js) fails the whole deploy. so /users rewrites here instead of
-// being its own function file. the branch reads the daemon's last
+// rewrite (see vercel.json) to the router: the log is history, the user
+// list is current state, and it lives at its own url — but the whole
+// bouncer api is one serverless function now (router.js, dec 9, 2026),
+// so /users rewrites here instead of being its own file. the branch reads
+// the daemon's last
 // membership snapshot (bouncer:users:<chan>) and returns it whole —
 // { ok, channel, users: [{ nick, modes, prefix }], count, updatedAt,
 // ageMs } — an unknown channel returns an empty list. the ui replaces

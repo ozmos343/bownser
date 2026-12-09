@@ -18,7 +18,7 @@
 // effort: a push failure never fails the ingest, and the push counts ride
 // along in the response so the daemon log shows they went out. "not your
 // own sends" needs the nick check, not just direction: the echo comes
-// back from the server as an inbound message from oz[bouncer], so
+// back from the server as an inbound message from oz, so
 // direction alone lets it through and oz gets notified about his own
 // messages. (dec 7, 2026.)
 

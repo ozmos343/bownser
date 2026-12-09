@@ -1,8 +1,8 @@
 // GET /api/bouncer/push/config — public. the VAPID public key is public
 // by design: the browser needs it to subscribe, and it identifies nothing
 // about the server. returns { ok, configured, vapidPublicKey }.
-const lib = require('../_lib');
-const push = require('../_push');
+const lib = require('./_lib');
+const push = require('./_push');
 
 module.exports = async (req, res) => {
   if (req.method !== 'GET') {
