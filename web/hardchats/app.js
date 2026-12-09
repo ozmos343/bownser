@@ -473,8 +473,9 @@ composer.addEventListener('submit', async (e) => {
 // same as any pasted link. on any failure the status line says so in
 // plain text and the file stays staged, so send can be hit again to
 // retry it. the send api and the daemon are untouched. the up-service
-// lives at up.casuconsulto.click:8443; the status line doubles as the
-// upload progress line while an upload is running.
+// lives at up.casuconsulto.click (no port — caddy holds 443 since dec 9);
+// the status line doubles as the upload progress line while an upload
+// is running.
 
 function setUploadStatus(text) {
   pushStatus.hidden = false;
