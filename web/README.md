@@ -33,7 +33,7 @@ web/
                          _send (POST send), _outbox (GET outbox, daemon),
                          _ack (POST ack, daemon), _status (GET status),
                          _upload-token (GET upload-token, mints a token
-                         for the up-service — see image uploads below),
+                         for the up-service — see file uploads below),
                          _push-config / _push-subscribe / _push-unsubscribe
                          (web push; /push/test was removed dec 9, 2026)
   scripts/outbox-poller.mjs   daemon-side sketch: peek, send, ack
@@ -62,7 +62,7 @@ web/
    | `BOUNCER_UI_PASSCODE_HASH` | sha256 hex of the ui passcode (preferred) |
    | `BOUNCER_UI_PASSCODE` | plaintext passcode (fallback if no hash set) |
    | `BOUNCER_UI_SECRET` | hmac secret signing session cookies (falls back to the passcode hash) |
-   | `UPLOAD_TOKEN_SECRET` | shared secret with the up-service, signs upload tokens (see image uploads) |
+   | `UPLOAD_TOKEN_SECRET` | shared secret with the up-service, signs upload tokens (see file uploads) |
 3. **deploy.** two shapes, same files:
    - *standalone test:* deploy this folder as its own vercel project
      (`vercel deploy --prod` from a temp copy, per the usual cli flow).
@@ -197,7 +197,7 @@ curl -s -b cookies.txt https://casuconsulto.click/api/bouncer/upload-token
 # expired token.
 ```
 
-## image uploads
+## image + audio uploads
 
 the ui never uploads to vercel: it mints a token, posts the file
 straight to the up-service, then sends the result as one chat message.
@@ -205,9 +205,10 @@ straight to the up-service, then sends the result as one chat message.
 ```
 browser --GET--> /api/bouncer/upload-token   (ui session, 10-min token)
 browser --POST-> https://up.casuconsulto.click:8443/upload
-                 multipart {file, token}   (images only, max 10mb)
+                 multipart {file, token}   (images + audio, max 10mb)
 browser --POST-> /api/bouncer/send  "<url> — <description>"
-                 (just the url when description is null)
+                 (just the url when description is null — always,
+                 for audio, which the service does not describe)
 ```
 
 the up-service is a small fastapi app on the cloudzy box
@@ -226,14 +227,20 @@ env var on the vercel project — the same value both sides, set once,
 never printed anywhere.
 
 the ui flow (hardchats/app.js): 📎 before the send button opens a
-hidden `<input type="file" accept="image/*">`; dropping an image on
-the log / composer works too (the whole chat panel is the drop zone,
-so it works at phone width). the status line shows `uploading…` then
-`describing…` while it runs; any failure shows a plain error there
-and nothing is sent. the sent url linkifies via the existing
-`linkifyText`, and the send api / daemon are untouched — the image
-post is an ordinary `/send` message, one line, optimistic pending row
-until the daemon echo arrives.
+hidden `<input type="file" accept="image/*,audio/*">`; dropping a
+file on the log / composer works too (the whole chat panel is the
+drop zone, so it works at phone width), and so does pasting one —
+ctrl+v on desktop, paste from the clipboard on mobile, both read
+`clipboardData` items and run image/audio files through the same
+upload flow. pasting several files at once uploads them one at a
+time, in order, one message per file. a clipboard with no file in it
+is a plain text paste and is never intercepted. the status line shows
+`uploading…` then `describing…` while an image runs (audio skips the
+describing step — there is no description — and sends just the url);
+any failure shows a plain error there and nothing is sent. the sent
+url linkifies via the existing `linkifyText`, and the send api /
+daemon are untouched — the file post is an ordinary `/send` message,
+one line, optimistic pending row until the daemon echo arrives.
 
 caveats, dec 9, 2026: dns for `up.casuconsulto.click` does not exist
 yet, so the upload url does not resolve until it lands — the token
@@ -272,12 +279,17 @@ same-origin and unaffected.
   `/me <action>`, `/join #chan`, `/part` (single-line only).
   a multiline send goes out as one message per line, one optimistic
   pending row per line, until each line's daemon echo arrives.
-- image upload: 📎 before the send button, or drop an image on the
+- file upload: 📎 before the send button, drop a file on the
   log / composer (whole chat panel is the drop zone, phone-width
-  included). token -> upload -> one `<url> — <description>` message
-  via the existing send api; `uploading…` / `describing…` in the
-  status line, plain error there on failure, nothing sent. see
-  image uploads above.
+  included), or paste one (ctrl+v / mobile clipboard paste while
+  the composer or chat panel is focused). images and audio both
+  accepted; token -> upload -> one `<url> — <description>` message
+  for images, just the url for audio (no description);
+  `uploading…` / `describing…` (images only) in the status line,
+  plain error there on failure, nothing sent. several pasted or
+  dropped files go one at a time, one message per file. plain text
+  paste into the composer is never intercepted. see file uploads
+  above.
 - links in messages are linkified in the ui (http(s):// and www.),
   opening in a new tab (`target="_blank"` + `rel="noopener"`); the
   text is html-escaped first, so a message can never inject markup.
