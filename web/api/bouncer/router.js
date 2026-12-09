@@ -29,6 +29,7 @@ const HANDLERS = {
   outbox: require('./_outbox'),
   send: require('./_send'),
   status: require('./_status'),
+  'upload-token': require('./_upload-token'),
   'push-config': require('./_push-config'),
   'push-subscribe': require('./_push-subscribe'),
   'push-unsubscribe': require('./_push-unsubscribe'),
