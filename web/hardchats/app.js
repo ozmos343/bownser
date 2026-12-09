@@ -461,11 +461,9 @@ composer.addEventListener('submit', async (e) => {
 // images only). the sent url linkifies via linkifyText, same as any
 // pasted link. on any failure the status line says so in plain text
 // and nothing is sent. the send api and the daemon are untouched.
-// two things outside this file gate the flow end to end: dns for
-// up.casuconsulto.click does not exist yet, and the up-service sends
-// no cors headers, so a browser at casuconsulto.click cannot read its
-// response until that lands — the token step and the send step work
-// regardless; only the cross-origin upload read is blocked.
+// the up-service lives at up.casuconsulto.click:8443 (dns + cert live
+// since dec 9); the status line doubles as the upload progress line
+// while an upload is running.
 
 function setUploadStatus(text) {
   pushStatus.hidden = false;
@@ -642,11 +640,9 @@ refreshBtn.addEventListener('click', () => location.reload());
 // server side is /api/bouncer/push/*, VAPID, subscriptions in the same kv.
 // iphone: this only delivers in the background from the home-screen app
 // (safari -> share -> add to home screen, ios 16.4+), never from a plain
-// safari tab — the status line says so when that's where you are.
+// safari tab.
 
 const pushSupported = ('serviceWorker' in navigator) && ('PushManager' in window);
-const isIos = /iPhone|iPad|iPod/.test(navigator.userAgent || '');
-const isStandalone = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 
 let pushReg = null;
 let pushInitDone = false;
@@ -666,69 +662,39 @@ function urlBase64ToUint8Array(base64String) {
   return out;
 }
 
-function openPushDb() {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open('hardchats', 1);
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
-}
-
-async function readLastPush() {
-  try {
-    const db = await openPushDb();
-    const rows = await new Promise((resolve, reject) => {
-      const tx = db.transaction('pushlog', 'readonly');
-      const req = tx.objectStore('pushlog').getAll();
-      req.onsuccess = () => resolve(req.result || []);
-      req.onerror = () => reject(req.error);
-    });
-    if (!rows.length) return null;
-    return rows.reduce((a, b) => (a.ts > b.ts ? a : b));
-  } catch {
-    return null;
-  }
-}
-
 async function refreshPushUi() {
   if (uploadBusy) return; // the status line belongs to the upload right now
   if (!pushSupported) {
     pushBtn.hidden = true;
     pushStatus.hidden = false;
-    pushStatus.textContent = isIos
-      ? 'push: this browser can’t do web push — on iphone, open hardchats from the home-screen app (safari → share → add to home screen, ios 16.4+).'
-      : 'push: this browser doesn’t support web push.';
+    pushStatus.textContent = 'push: not supported in this browser';
     return;
   }
   pushStatus.hidden = false;
   try {
     pushReg = pushReg || await navigator.serviceWorker.getRegistration('/hardchats/');
-    if (!pushReg) { pushBtn.hidden = true; pushStatus.textContent = 'push: service worker isn’t registered yet — reload once.'; return; }
+    if (!pushReg) { pushBtn.hidden = true; pushStatus.textContent = 'push: reload once'; return; }
     const sub = await pushReg.pushManager.getSubscription();
-    const last = await readLastPush();
-    const lastBit = last ? ` · last push ${fmtTime(last.ts)}` : ' · no pushes received yet';
     if (Notification.permission === 'denied') {
       pushBtn.hidden = false;
       pushBtn.disabled = true;
       pushBtn.textContent = 'notifications blocked';
-      pushStatus.textContent = 'push: blocked — allow notifications for this site in the browser / system settings, then reload.';
+      pushStatus.textContent = 'push: blocked';
       return;
     }
     pushBtn.disabled = false;
     if (sub) {
       pushBtn.hidden = false;
       pushBtn.textContent = 'notifications on ✓';
-      pushStatus.textContent = 'push: on — every chat message notifies this device.' + lastBit;
+      pushStatus.textContent = 'push: on — this device';
     } else {
       pushBtn.hidden = false;
       pushBtn.textContent = 'enable notifications';
-      pushStatus.textContent = (isIos && !isStandalone)
-        ? 'push: off — on iphone, open hardchats from the home-screen icon to subscribe (a safari tab can’t receive pushes in the background).'
-        : 'push: off — every chat message will notify this device once enabled.' + lastBit;
+      pushStatus.textContent = 'push: off';
     }
   } catch {
     pushBtn.hidden = true;
-    pushStatus.textContent = 'push: couldn’t check the subscription — reload and try again.';
+    pushStatus.textContent = 'push: couldn’t check — reload';
   }
 }
 

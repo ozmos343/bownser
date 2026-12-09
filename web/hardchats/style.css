@@ -136,27 +136,30 @@ code { font-family: var(--mono); color: var(--amber); font-size: 12px; }
 .msg.sys { color: var(--muted); font-style: italic; }
 .msg.sys .body { color: var(--muted); }
 .empty { color: var(--muted); font-size: 13px; padding: 0 12px 8px; }
+/* composer: channel on its own line, then one row — the input takes
+   everything except a thumb-sized send button. the paperclip lives
+   inside the input box, right side, on the first row. */
 .composer {
-  display: flex; gap: 8px; padding: 10px; border-top: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 6px; padding: 10px; border-top: 1px solid var(--line);
   background: var(--pane2);
 }
-.chan-label { color: var(--green); font-family: var(--mono); font-size: 13px; align-self: center; white-space: nowrap; }
-.composer input { flex: 1; min-width: 0; }
+.chan-label { color: var(--green); font-family: var(--mono); font-size: 13px; white-space: nowrap; }
+.composer-row { display: flex; gap: 8px; align-items: stretch; }
+.input-wrap { position: relative; flex: 1; min-width: 0; display: flex; }
 .composer textarea {
   flex: 1; min-width: 0; resize: none; overflow-y: auto;
   background: var(--pane2); color: var(--text);
-  border: 1px solid var(--line); border-radius: 4px; padding: 8px 10px;
+  border: 1px solid var(--line); border-radius: 4px; padding: 8px 40px 8px 10px;
   font-family: var(--sans); font-size: 14px; line-height: 1.4; max-height: 132px;
 }
 .composer textarea:focus { outline: 2px solid var(--green); outline-offset: 1px; }
-/* the attach button: ghost-shaped, not the green send block — it is a
-   secondary action. padding keeps the tap target phone-sized. */
 .attach {
+  position: absolute; right: 2px; top: 2px;
   background: transparent; color: var(--muted);
-  border: 1px solid var(--line); font-weight: 400; padding: 8px 11px;
-  align-self: center;
+  border: 0; font-weight: 400; padding: 8px 10px;
 }
-.attach:hover { color: var(--text); border-color: var(--muted); }
+.attach:hover { color: var(--text); }
+.send { flex: 0 0 auto; }
 /* drag-over highlight on the whole chat panel (log + composer). */
 .chat.dragover { outline: 2px dashed var(--green); outline-offset: -2px; }
 .chat.dragover .log { background: rgba(57, 255, 106, .04); }
