@@ -205,7 +205,7 @@ straight to the up-service, then sends the result as one chat message.
 ```
 browser --GET--> /api/bouncer/upload-token   (ui session, 10-min token)
 browser --POST-> https://up.casuconsulto.click:8443/upload
-                 multipart {file, token}   (images + audio, max 10mb)
+                 multipart {file, token}   (images 10mb, audio 50mb)
 browser --POST-> /api/bouncer/send  "<url> — <description>"
                  (just the url when description is null — always,
                  for audio, which the service does not describe)
@@ -226,29 +226,26 @@ serves the file, `GET /<id>.json` the sidecar, `GET /health` is
 env var on the vercel project — the same value both sides, set once,
 never printed anywhere.
 
-the ui flow (hardchats/app.js): 📎 before the send button opens a
-hidden `<input type="file" accept="image/*,audio/*">`; dropping a
-file on the log / composer works too (the whole chat panel is the
-drop zone, so it works at phone width), and so does pasting one —
-ctrl+v on desktop, paste from the clipboard on mobile, both read
-`clipboardData` items and run image/audio files through the same
-upload flow. pasting several files at once uploads them one at a
-time, in order, one message per file. a clipboard with no file in it
-is a plain text paste and is never intercepted. the status line shows
-`uploading…` then `describing…` while an image runs (audio skips the
-describing step — there is no description — and sends just the url);
-any failure shows a plain error there and nothing is sent. the sent
-url linkifies via the existing `linkifyText`, and the send api /
-daemon are untouched — the file post is an ordinary `/send` message,
-one line, optimistic pending row until the daemon echo arrives.
-
-caveats, dec 9, 2026: dns for `up.casuconsulto.click` does not exist
-yet, so the upload url does not resolve until it lands — the token
-step and the send step work regardless. the up-service also sends no
-cors headers as of dec 9, so a browser at `casuconsulto.click`
-cannot read its cross-origin upload response until that is added on
-the service side; the token minting and the message send are
-same-origin and unaffected.
+the ui flow (hardchats/app.js): 📎 opens a hidden `<input
+type="file" accept="image/*,audio/*" multiple>`; dropping a file on
+the log / composer works too (the whole chat panel is the drop zone,
+so it works at phone width), and so does pasting one — ctrl+v on
+desktop, paste from the clipboard on mobile, both read
+`clipboardData` items. none of that sends anything: pick / drop /
+paste only *stages* the file on the composer, with a small preview —
+a thumbnail for images, a filename chip for audio — and an × on each
+to drop it before sending. send (enter, or the send button) uploads
+the staged files one at a time, in order, one message per file,
+after any typed text. a clipboard with no file in it is a plain text
+paste and is never intercepted. the status line shows `uploading…`
+then `describing…` while an image runs (audio skips the describing
+step — there is no description — and sends just the url); any failure
+shows a plain error there and the file stays staged, so send can be
+hit again to retry it. the sent url linkifies via the existing
+`linkifyText`, and the send api / daemon are untouched — the file
+post is an ordinary `/send` message, one line, optimistic pending
+row until the daemon echo arrives. switching channel or logging out
+drops staged files.
 
 ## kv data model
 

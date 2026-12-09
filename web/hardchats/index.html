@@ -57,11 +57,12 @@
       <div id="emptyState" class="empty">no messages yet — the daemon posts here as they arrive.</div>
       <form id="composer" class="composer">
         <span id="chanLabel" class="chan-label">#—</span>
+        <div id="attachPreview" class="attach-preview" hidden></div>
         <div class="composer-row">
           <div class="input-wrap">
             <textarea id="msgInput" rows="1" placeholder="message…  /me does a thing · /join #chan" autocomplete="off" maxlength="10000"></textarea>
             <button id="attachBtn" class="attach" type="button" aria-label="attach image or audio" title="attach image or audio">📎</button>
-            <input id="fileInput" type="file" accept="image/*,audio/*" hidden>
+            <input id="fileInput" type="file" accept="image/*,audio/*" multiple hidden>
           </div>
           <button type="submit" class="send">send</button>
         </div>

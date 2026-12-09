@@ -160,6 +160,15 @@ code { font-family: var(--mono); color: var(--amber); font-size: 12px; }
 }
 .attach:hover { color: var(--text); }
 .send { flex: 0 0 auto; }
+/* staged attachments: messenger-style preview strip above the input.
+   images get a thumbnail, audio a filename chip; × drops one before
+   sending. nothing leaves the device until send is hit. */
+.attach-preview { display: flex; gap: 8px; flex-wrap: wrap; }
+.attach-preview[hidden] { display: none; }
+.preview-item { position: relative; flex: 0 0 auto; }
+.preview-item img { display: block; width: 64px; height: 64px; object-fit: cover; border-radius: 4px; border: 1px solid var(--line); }
+.preview-audio { display: flex; align-items: center; max-width: 200px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 4px; background: var(--pane); color: var(--text); font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.preview-remove { position: absolute; top: -7px; right: -7px; width: 20px; height: 20px; padding: 0; border-radius: 50%; background: var(--pane); color: var(--text); border: 1px solid var(--line); font-size: 13px; line-height: 1; }
 /* drag-over highlight on the whole chat panel (log + composer). */
 .chat.dragover { outline: 2px dashed var(--green); outline-offset: -2px; }
 .chat.dragover .log { background: rgba(57, 255, 106, .04); }

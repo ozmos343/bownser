@@ -14,7 +14,7 @@ const channelList = $('channelList'), logEl = $('log'), emptyState = $('emptySta
 const userList = $('userList'), userCount = $('userCount'), userMeta = $('userMeta'), userEmpty = $('userEmpty');
 const usersPanel = $('usersPanel'), usersToggle = $('usersToggle');
 const composer = $('composer'), msgInput = $('msgInput'), chanLabel = $('chanLabel');
-const chatPanel = $('chatPanel'), attachBtn = $('attachBtn'), fileInput = $('fileInput');
+const chatPanel = $('chatPanel'), attachBtn = $('attachBtn'), fileInput = $('fileInput'), attachPreview = $('attachPreview');
 const joinForm = $('joinForm'), joinInput = $('joinInput');
 const statusPill = $('statusPill'), statusMeta = $('statusMeta'), logoutBtn = $('logoutBtn');
 const refreshBtn = $('refreshBtn');
@@ -29,6 +29,7 @@ let pending = [];            // optimistic own messages awaiting the daemon echo
 let pollTimer = null;
 let authed = false;
 let uploadBusy = false;     // a file upload is in flight — the status line is its, not push's
+let pendingFiles = [];       // staged attachments: [{file, url}] — url is the preview object url, images only
 let selfNick = null;         // daemon nick, from the status pill — "you" in the user list
 let usersUpdatedAt = null;   // ts of the user-list snapshot currently shown
 // channel a notification tap (or a ?channel= link) asked for, applied
@@ -269,6 +270,7 @@ function showLogin() {
   logoutBtn.hidden = true;
   pushBtn.hidden = true;
   pushStatus.hidden = true;
+  clearPending(); // staged attachments don't survive a logout
   stopPolling();
   passcodeInput.focus();
 }
@@ -350,6 +352,7 @@ function switchChannel(ch) {
   lastTs = 0;
   seenIds = new Set();
   pending = [];
+  clearPending(); // staged attachments belong to the old channel
   logEl.innerHTML = '';
   emptyState.hidden = false;
   chanLabel.textContent = ch;
@@ -414,56 +417,64 @@ msgInput.addEventListener('keydown', (e) => {
 
 composer.addEventListener('submit', async (e) => {
   e.preventDefault();
+  if (!current) return;
   const raw = msgInput.value.trim();
-  if (!raw || !current) return;
+  if (!raw && !pendingFiles.length) return;
   msgInput.value = '';
   autoGrow();
 
-  // slash commands are single-line only: a multiline paste starting
-  // with /join is a message, not a command.
-  if (!raw.includes('\n') && raw.startsWith('/join ')) {
-    const ch = raw.slice(6).trim();
-    if (!ch) return;
-    const target = ch.startsWith('#') || ch.startsWith('&') ? ch : '#' + ch;
-    if (await sendCurrent('join', '', target)) switchChannel(target);
-    return;
-  }
-  if (raw === '/part') {
-    const parted = current;
-    if (await sendCurrent('part', '')) {
-      // the server drops the parted channel from the ui list on the
-      // next poll; don't sit on its empty log. back to #tcpdirect,
-      // unless that's the one you just parted.
-      if (parted && parted !== '#tcpdirect') switchChannel('#tcpdirect');
+  if (raw) {
+    // slash commands are single-line only: a multiline paste starting
+    // with /join is a message, not a command.
+    if (!raw.includes('\n') && raw.startsWith('/join ')) {
+      const ch = raw.slice(6).trim();
+      if (!ch) return;
+      const target = ch.startsWith('#') || ch.startsWith('&') ? ch : '#' + ch;
+      if (await sendCurrent('join', '', target)) switchChannel(target);
+      return;
     }
-    return;
-  }
-  let kind = 'message';
-  let text = raw;
-  if (raw.startsWith('/me ')) { kind = 'action'; text = raw.slice(4); }
-  const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
-  if (!lines.length) return;
-  if (await sendCurrent(kind, text)) {
-    for (const line of lines) {
-      const optimistic = { id: 'local-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8), ts: Date.now(), channel: current, text: line, kind };
-      pending.push(optimistic);
-      renderPending(optimistic);
+    if (raw === '/part') {
+      const parted = current;
+      if (await sendCurrent('part', '')) {
+        // the server drops the parted channel from the ui list on the
+        // next poll; don't sit on its empty log. back to #tcpdirect,
+        // unless that's the one you just parted.
+        if (parted && parted !== '#tcpdirect') switchChannel('#tcpdirect');
+      }
+      return;
+    }
+    let kind = 'message';
+    let text = raw;
+    if (raw.startsWith('/me ')) { kind = 'action'; text = raw.slice(4); }
+    const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+    if (!lines.length) return;
+    if (await sendCurrent(kind, text)) {
+      for (const line of lines) {
+        const optimistic = { id: 'local-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8), ts: Date.now(), channel: current, text: line, kind };
+        pending.push(optimistic);
+        renderPending(optimistic);
+      }
     }
   }
+  // staged attachments go after the text, one message per file, in
+  // order. a file that fails stays staged, so send can be hit again
+  // to retry it — or × to drop it.
+  await sendPendingFiles();
 });
 
 // -------------------------------------------------------- file upload ---
-// pick (📎), drop, or paste an image or audio file -> GET
-// /api/bouncer/upload-token -> POST the file to the up-service as
-// multipart {file, token} -> on success, send ONE message via the
-// existing /send: "<url> — <description>" for images, just the url
-// for audio (there is no description — the up-service describes
-// images only). the sent url linkifies via linkifyText, same as any
-// pasted link. on any failure the status line says so in plain text
-// and nothing is sent. the send api and the daemon are untouched.
-// the up-service lives at up.casuconsulto.click:8443 (dns + cert live
-// since dec 9); the status line doubles as the upload progress line
-// while an upload is running.
+// pick (📎), drop, or paste stages an image or audio file on the
+// composer with a preview — nothing sends until send is hit. then,
+// per file: GET /api/bouncer/upload-token -> POST the file to the
+// up-service as multipart {file, token} -> on success, send ONE
+// message via the existing /send: "<url> — <description>" for images,
+// just the url for audio (there is no description — the up-service
+// describes images only). the sent url linkifies via linkifyText,
+// same as any pasted link. on any failure the status line says so in
+// plain text and the file stays staged, so send can be hit again to
+// retry it. the send api and the daemon are untouched. the up-service
+// lives at up.casuconsulto.click:8443; the status line doubles as the
+// upload progress line while an upload is running.
 
 function setUploadStatus(text) {
   pushStatus.hidden = false;
@@ -471,19 +482,19 @@ function setUploadStatus(text) {
 }
 
 async function uploadFile(file) {
-  if (!current) { setUploadStatus('upload: pick a channel first.'); return; }
+  if (!current) { setUploadStatus('upload: pick a channel first.'); return false; }
   const isImage = file && file.type && file.type.startsWith('image/');
   const isAudio = file && file.type && file.type.startsWith('audio/');
   if (!isImage && !isAudio) {
     setUploadStatus('upload: only images and audio — jpeg, png, webp, gif, heic, mp3, wav, ogg, m4a.');
-    return;
+    return false;
   }
-  if (uploadBusy) return;
+  if (uploadBusy) return false;
   uploadBusy = true;
   try {
     setUploadStatus('uploading…');
     const { res, data } = await api('/upload-token');
-    if (res.status === 401) { showLogin(); return; }
+    if (res.status === 401) { showLogin(); return false; }
     if (!res.ok || !data || !data.ok || !data.token || !data.uploadUrl) {
       throw new Error((data && data.error) || ('token failed: ' + res.status));
     }
@@ -506,7 +517,7 @@ async function uploadFile(file) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ channel: current, text, kind: 'message' }),
     });
-    if (sent.res.status === 401) { showLogin(); return; }
+    if (sent.res.status === 401) { showLogin(); return false; }
     if (!sent.res.ok || !sent.data || !sent.data.ok) {
       throw new Error('send failed: ' + (sent.data && sent.data.error ? sent.data.error : sent.res.status));
     }
@@ -517,28 +528,97 @@ async function uploadFile(file) {
     // longer busy — refreshPushUi skips while uploadBusy is set.
     uploadBusy = false;
     await refreshPushUi();
+    return true;
   } catch (e) {
     setUploadStatus('upload failed: ' + (e && e.message ? e.message : 'unknown error'));
+    return false;
   } finally {
     uploadBusy = false;
   }
 }
 
-// several files at once (a multi-file paste or drop) go one at a
-// time, in order, one message per file — the same one-message-per-
-// item pattern as a multiline send. uploadFile's uploadBusy guard
-// only blocks a second upload started while one is in flight; these
-// awaits are sequential, so each starts after the last finished.
-async function uploadFiles(files) {
-  for (const file of files) await uploadFile(file);
+// staged attachments: pick / drop / paste stages files on the
+// composer with a preview (messenger-style) and nothing leaves the
+// device until send is hit — that way the wrong file never goes out
+// by accident. × drops one before sending; switching channel or
+// logging out drops them all.
+function isUploadable(file) {
+  return file && file.type && (file.type.startsWith('image/') || file.type.startsWith('audio/'));
+}
+
+function attachFiles(files) {
+  let rejected = false;
+  for (const file of files || []) {
+    if (!isUploadable(file)) { rejected = true; continue; }
+    const url = file.type.startsWith('image/') ? URL.createObjectURL(file) : null;
+    pendingFiles.push({ file, url });
+  }
+  if (rejected) setUploadStatus('upload: only images and audio — jpeg, png, webp, gif, heic, mp3, wav, ogg, m4a.');
+  renderPreview();
+  msgInput.focus();
+}
+
+function removePending(entry) {
+  const i = pendingFiles.indexOf(entry);
+  if (i === -1) return;
+  if (entry.url) URL.revokeObjectURL(entry.url);
+  pendingFiles.splice(i, 1);
+  renderPreview();
+}
+
+function clearPending() {
+  for (const entry of pendingFiles) if (entry.url) URL.revokeObjectURL(entry.url);
+  pendingFiles = [];
+  renderPreview();
+}
+
+function renderPreview() {
+  attachPreview.innerHTML = '';
+  attachPreview.hidden = pendingFiles.length === 0;
+  for (const entry of pendingFiles) {
+    const item = document.createElement('div');
+    item.className = 'preview-item';
+    if (entry.url) {
+      const img = document.createElement('img');
+      img.src = entry.url;
+      img.alt = entry.file.name || 'image to send';
+      item.appendChild(img);
+    } else {
+      const chip = document.createElement('span');
+      chip.className = 'preview-audio';
+      chip.textContent = '♪ ' + (entry.file.name || 'audio file');
+      item.appendChild(chip);
+    }
+    const x = document.createElement('button');
+    x.type = 'button';
+    x.className = 'preview-remove';
+    x.setAttribute('aria-label', 'remove attachment');
+    x.textContent = '×';
+    x.addEventListener('click', () => removePending(entry));
+    item.appendChild(x);
+    attachPreview.appendChild(item);
+  }
+}
+
+// several staged files go one at a time, in order, one message per
+// file — the same one-message-per-item pattern as a multiline send.
+// uploadFile's uploadBusy guard only blocks a second upload started
+// while one is in flight; these awaits are sequential, so each starts
+// after the last finished. a file that fails stays staged.
+async function sendPendingFiles() {
+  if (!pendingFiles.length || !current) return;
+  for (const entry of [...pendingFiles]) {
+    if (await uploadFile(entry.file)) removePending(entry);
+  }
+  renderPreview();
 }
 
 attachBtn.addEventListener('click', () => fileInput.click());
 
 fileInput.addEventListener('change', () => {
-  const file = fileInput.files && fileInput.files[0];
+  const files = fileInput.files ? [...fileInput.files] : [];
   fileInput.value = '';
-  if (file) uploadFile(file);
+  if (files.length) attachFiles(files);
 });
 
 // drag and drop onto the log / composer, not just the picker: the
@@ -561,19 +641,20 @@ chatPanel.addEventListener('drop', (e) => {
   e.preventDefault();
   chatPanel.classList.remove('dragover');
   const files = e.dataTransfer && e.dataTransfer.files ? [...e.dataTransfer.files] : [];
-  if (files.length) uploadFiles(files);
+  if (files.length) attachFiles(files);
 });
 
 // paste: ctrl+v on desktop, paste from the clipboard on mobile —
 // same event path either way (mobile browsers fire paste on the
 // focused editable, i.e. the composer). read the clipboard items,
-// take image and audio files, run them through the exact same upload
-// flow as attach/drop. a clipboard with no file in it is a plain
-// text paste: do nothing and never preventDefault, so text still
-// lands in the composer untouched. the listener is document-wide but
-// only fires when the paste target is inside the chat panel, or the
-// page body itself (clicking the log leaves focus on the body) — a
-// paste into the join box or the passcode field is never touched.
+// take image and audio files, stage them on the composer, same as
+// attach/drop — nothing sends until send is hit. a clipboard with no
+// file in it is a plain text paste: do nothing and never
+// preventDefault, so text still lands in the composer untouched. the
+// listener is document-wide but only fires when the paste target is
+// inside the chat panel, or the page body itself (clicking the log
+// leaves focus on the body) — a paste into the join box or the
+// passcode field is never touched.
 document.addEventListener('paste', async (e) => {
   if (!authed || !current) return;
   const t = e.target;
@@ -588,7 +669,7 @@ document.addEventListener('paste', async (e) => {
   }
   if (!files.length) return; // plain text paste: leave it alone
   e.preventDefault();
-  await uploadFiles(files);
+  attachFiles(files);
 });
 
 usersToggle.addEventListener('click', () => {
