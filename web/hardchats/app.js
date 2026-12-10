@@ -885,6 +885,8 @@ document.addEventListener('paste', async (e) => {
   if (!inChat) return;
   const cd = e.clipboardData;
   const items = (cd && cd.items) || [];
+  let dtFiles = [];
+  try { dtFiles = (cd && cd.files) || []; } catch { /* no files list */ }
   const files = [];
   const seen = new Set();
   let rejected = false;
@@ -901,7 +903,11 @@ document.addEventListener('paste', async (e) => {
   };
   for (const item of items) {
     if (item.kind === 'file') {
-      const f = item.getAsFile();
+      // getAsFile can throw on some browsers for some items — a throw
+      // used to kill the whole handler silently, nothing staged, no
+      // message. never let one item take the paste down with it.
+      let f = null;
+      try { f = item.getAsFile(); } catch { nullFile = true; }
       if (f) addFile(f);
       else nullFile = true;
     } else if (item.kind === 'string') {
@@ -909,7 +915,6 @@ document.addEventListener('paste', async (e) => {
       if ((item.type || '').includes('file-url')) fileUrl = true;
     }
   }
-  const dtFiles = (cd && cd.files) || [];
   for (const f of dtFiles) addFile(f);
   if (files.length) {
     e.preventDefault();
@@ -927,7 +932,12 @@ document.addEventListener('paste', async (e) => {
   }
   // a clipboard that held only file-ish things and yielded nothing is
   // a failure worth naming; a plain text paste never reaches here.
-  if ((nullFile || items.length) && !hasText) {
+  // and if the event fired but the clipboard came back completely
+  // empty to the page, say that too — it means ios never handed the
+  // file over at all, which is a different failure from a bad file.
+  if (cd && !items.length && !dtFiles.length) {
+    setUploadStatus('paste: nothing came through — the clipboard looks empty to the page.');
+  } else if ((nullFile || items.length) && !hasText) {
     setUploadStatus('paste: the file didn\'t come through — try 📎 instead.');
   }
 });
