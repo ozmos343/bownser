@@ -568,6 +568,19 @@ function setUploadStatus(text) {
   pushStatus.textContent = text;
 }
 
+// a status message that reverts on its own: the push status line is
+// shared with upload/paste messages, and a paste diagnostic shouldn't
+// sit there forever in place of "push: on — this device". after a few
+// seconds the push status comes back — unless an upload is running,
+// in which case refreshPushUi skips and the upload's own completion
+// restores it instead.
+let statusTimer = null;
+function setTransientStatus(text, ms = 8000) {
+  setUploadStatus(text);
+  if (statusTimer) clearTimeout(statusTimer);
+  statusTimer = setTimeout(() => { statusTimer = null; refreshPushUi(); }, ms);
+}
+
 async function uploadFile(file) {
   if (!current) { setUploadStatus('upload: pick a channel first.'); return false; }
   const isImage = file && file.type && file.type.startsWith('image/');
@@ -921,13 +934,15 @@ document.addEventListener('paste', async (e) => {
     attachFiles(files);
     return;
   }
+  // paste diagnostics are transient: they borrow the push status line
+  // for a few seconds, then the push status comes back on its own.
   if (fileUrl) {
     e.preventDefault();
-    setUploadStatus('paste: that came through as a file link, not the file — use 📎 to pick it instead.');
+    setTransientStatus('paste: that came through as a file link, not the file — use 📎 to pick it instead.');
     return;
   }
   if (rejected) {
-    setUploadStatus('upload: only images, audio, video, text and json — jpeg, png, webp, gif, heic, mp3, wav, ogg, m4a, wma, mp4, webm, mov, txt, json.');
+    setTransientStatus('upload: only images, audio, video, text and json — jpeg, png, webp, gif, heic, mp3, wav, ogg, m4a, wma, mp4, webm, mov, txt, json.');
     return;
   }
   // a clipboard that held only file-ish things and yielded nothing is
@@ -936,9 +951,9 @@ document.addEventListener('paste', async (e) => {
   // empty to the page, say that too — it means ios never handed the
   // file over at all, which is a different failure from a bad file.
   if (cd && !items.length && !dtFiles.length) {
-    setUploadStatus('paste: nothing came through — the clipboard looks empty to the page.');
+    setTransientStatus('paste: nothing came through — the clipboard looks empty to the page. ios isn\'t handing the file over — use 📎 to pick it instead.');
   } else if ((nullFile || items.length) && !hasText) {
-    setUploadStatus('paste: the file didn\'t come through — try 📎 instead.');
+    setTransientStatus('paste: the file didn\'t come through — try 📎 instead.');
   }
 });
 
