@@ -21,6 +21,11 @@ from .send_queue import OutboundMessage, SendQueue
 
 logger = logging.getLogger("bouncer.daemon")
 
+# heartbeat cadence: the api calls the daemon online while its status
+# timestamp is fresher than 60s, stale to 5 minutes, offline after that.
+# 30s leaves margin on a slow post without spamming the api.
+HEARTBEAT_INTERVAL_SEC = 30
+
 
 class BouncerDaemon:
     def __init__(self, config: BouncerConfig):
@@ -198,6 +203,35 @@ class BouncerDaemon:
                 await self.flush_ingest_buffer()
             except asyncio.CancelledError:
                 break
+
+    async def _heartbeat_loop(self):
+        """Post a status-only heartbeat every HEARTBEAT_INTERVAL_SEC.
+
+        The api refreshes its daemon-alive timestamp on every ingest,
+        but ingest only happens when there is chat traffic or a
+        membership change — so in a quiet channel the ui pill went
+        stale after 60s and offline after 5 minutes while the daemon
+        sat there perfectly alive and connected. The heartbeat decouples
+        proof-of-life from traffic. It also carries the real nick and
+        server, which the daemon never sent before: the stored status
+        kept a stale placeholder server ("irc.example") forever because
+        the api preserves nick/server from the last explicit status.
+        Gated on the irc socket being up, so a disconnected daemon
+        still shows as offline instead of heartbeating a lie.
+        """
+        while self._running:
+            try:
+                await asyncio.sleep(HEARTBEAT_INTERVAL_SEC)
+                if not self.irc_client.is_connected:
+                    continue
+                await self.api_client.ingest([], status={
+                    "nick": self.irc_client.nick,
+                    "server": self.config.irc_server,
+                })
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.error("Error in heartbeat loop: %s", exc)
             except Exception as exc:
                 logger.error("Error in ingest flush loop: %s", exc)
 
@@ -357,6 +391,7 @@ class BouncerDaemon:
         self._tasks.append(asyncio.create_task(self._irc_supervisor_loop()))
         self._tasks.append(asyncio.create_task(self._ingest_flush_loop()))
         self._tasks.append(asyncio.create_task(self._outbox_poll_loop()))
+        self._tasks.append(asyncio.create_task(self._heartbeat_loop()))
 
         logger.info("All daemon tasks started. Running.")
 

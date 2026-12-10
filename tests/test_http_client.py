@@ -44,6 +44,52 @@ class TestHttpClient(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result)
 
     @patch("urllib.request.urlopen")
+    async def test_ingest_with_status(self, mock_urlopen):
+        mock_resp = MagicMock()
+        mock_resp.status = 200
+        mock_resp.read.return_value = b'{"ok":true}'
+        mock_urlopen.return_value.__enter__.return_value = mock_resp
+
+        events = [{"id": "ev1", "type": "privmsg", "channel": "#chan", "text": "hi"}]
+        result = await self.client.ingest(
+            events, status={"nick": "oz", "server": "ircd.chat"})
+        self.assertTrue(result)
+
+        req = mock_urlopen.call_args[0][0]
+        sent_body = json.loads(req.data.decode("utf-8"))
+        self.assertEqual(sent_body, {
+            "events": events,
+            "status": {"nick": "oz", "server": "ircd.chat"},
+        })
+
+    @patch("urllib.request.urlopen")
+    async def test_ingest_status_only_still_posts(self, mock_urlopen):
+        # the heartbeat: no events, no users, just status. it must be a
+        # real post, not swallowed by the empty-payload early return —
+        # otherwise a quiet channel never refreshes the ui pill.
+        mock_resp = MagicMock()
+        mock_resp.status = 200
+        mock_resp.read.return_value = b'{"ok":true}'
+        mock_urlopen.return_value.__enter__.return_value = mock_resp
+
+        result = await self.client.ingest(
+            [], status={"nick": "oz", "server": "ircd.chat"})
+        self.assertTrue(result)
+        self.assertTrue(mock_urlopen.called)
+        req = mock_urlopen.call_args[0][0]
+        sent_body = json.loads(req.data.decode("utf-8"))
+        self.assertEqual(sent_body, {
+            "events": [],
+            "status": {"nick": "oz", "server": "ircd.chat"},
+        })
+
+    @patch("urllib.request.urlopen")
+    async def test_ingest_empty_no_status_is_noop(self, mock_urlopen):
+        result = await self.client.ingest([])
+        self.assertTrue(result)
+        self.assertFalse(mock_urlopen.called)
+
+    @patch("urllib.request.urlopen")
     async def test_get_outbox_array_and_envelope(self, mock_urlopen):
         # 1. Direct array response
         mock_resp = MagicMock()

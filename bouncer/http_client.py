@@ -71,21 +71,28 @@ class BouncerApiClient:
             logger.warning("Network error on %s %s: %s", method, endpoint, ue.reason)
             raise
 
-    async def ingest(self, events: List[Dict[str, Any]], users: Optional[Dict[str, Any]] = None) -> bool:
+    async def ingest(self, events: List[Dict[str, Any]], users: Optional[Dict[str, Any]] = None, status: Optional[Dict[str, Any]] = None) -> bool:
         """
         Post a batch of IRC events to /ingest, optionally with a
-        channel-membership snapshot ({channel: [{nick, modes, prefix}]}).
+        channel-membership snapshot ({channel: [{nick, modes, prefix}]})
+        and/or a status object ({nick, server}).
         A users-only call (no events) is a real post, not a no-op:
         that is how a membership change in a quiet channel reaches
-        the api. Returns True on success, False otherwise.
+        the api. Same for a status-only call: that is the heartbeat —
+        the daemon's proof of life in a quiet channel, where no chat
+        traffic would otherwise trigger an ingest and the ui pill
+        would go stale and then offline while the daemon is fine.
+        Returns True on success, False otherwise.
         """
-        if not events and users is None:
+        if not events and users is None and status is None:
             return True
 
         # Wrap in payload envelope
         payload: Dict[str, Any] = {"events": events}
         if users is not None:
             payload["users"] = users
+        if status is not None:
+            payload["status"] = status
         try:
             await asyncio.to_thread(self._sync_request, "ingest", "POST", payload)
             logger.debug(
