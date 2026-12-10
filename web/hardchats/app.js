@@ -13,7 +13,7 @@ const loginForm = $('loginForm'), passcodeInput = $('passcode'), loginError = $(
 const channelList = $('channelList'), logEl = $('log'), emptyState = $('emptyState');
 const userList = $('userList'), userCount = $('userCount'), userMeta = $('userMeta'), userEmpty = $('userEmpty');
 const usersPanel = $('usersPanel'), usersToggle = $('usersToggle');
-const composer = $('composer'), msgInput = $('msgInput'), chanLabel = $('chanLabel');
+const composer = $('composer'), msgInput = $('msgInput'), chanLabel = $('chanLabel'), sendBtn = $('sendBtn');
 const chatPanel = $('chatPanel'), attachBtn = $('attachBtn'), fileInput = $('fileInput'), attachPreview = $('attachPreview');
 const joinForm = $('joinForm'), joinInput = $('joinInput');
 const statusPill = $('statusPill'), statusMeta = $('statusMeta'), logoutBtn = $('logoutBtn');
@@ -29,7 +29,7 @@ let pending = [];            // optimistic own messages awaiting the daemon echo
 let pollTimer = null;
 let authed = false;
 let uploadBusy = false;     // a file upload is in flight — the status line is its, not push's
-let pendingFiles = [];       // staged attachments: [{file, url}] — url is the preview object url, images only
+let pendingFiles = [];       // staged attachments: [{file, url, peaks}] — url is the preview object url (images + video), peaks the waveform for audio
 let mentionNick = null;      // the mention the composer currently carries, if any — the durable state behind the "nick: " in the box
 let describeImages = false;  // image descriptions are opt-in — off by default, persisted
 try { describeImages = localStorage.getItem('describeImages') === '1'; } catch { /* no storage */ }
@@ -422,7 +422,15 @@ function autoGrow() {
   msgInput.style.height = Math.min(msgInput.scrollHeight, 132) + 'px';
 }
 
+// the send button is only usable when there's something to send —
+// text in the box, or a staged file. otherwise it's darkened and
+// untappable, so it can't be hit by accident on an empty composer.
+function updateSendState() {
+  sendBtn.disabled = !(msgInput.value.trim() || pendingFiles.length);
+}
+
 msgInput.addEventListener('input', autoGrow);
+msgInput.addEventListener('input', updateSendState);
 msgInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
@@ -460,6 +468,7 @@ function setMention(nick) {
   mentionNick = nick;
   msgInput.value = mentionPrefix(nick) + body;
   autoGrow();
+  updateSendState();
   msgInput.focus();
   msgInput.setSelectionRange(msgInput.value.length, msgInput.value.length);
 }
@@ -489,6 +498,7 @@ composer.addEventListener('submit', async (e) => {
   if (!raw && !pendingFiles.length) return;
   msgInput.value = '';
   autoGrow();
+  updateSendState();
   // the mention is spent on send either way — the composer clears.
   // commands are detected on the text with the mention stripped, so a
   // tapped mention in front of "/join #x" doesn't break the command;
@@ -624,14 +634,24 @@ async function uploadFile(file) {
 // logging out drops them all.
 function isUploadable(file) {
   if (!file) return false;
-  const t = file.type || '';
+  const t = (file.type || '').toLowerCase();
+  const name = file.name || '';
+  // positively media, whatever the spelling — mime type, uti
+  // (public.mpeg-4-audio), or the extension when the browser says
+  // nothing useful.
   if (t.startsWith('image/') || t.startsWith('audio/') || t.startsWith('video/')) return true;
+  if (t.includes('image') || t.includes('audio') || t.includes('video')) return true;
   if (t === 'text/plain' || t === 'application/json') return true;
-  // some systems report no type for a file (the ios files app does
-  // this for audio) — the up-service re-validates by content anyway,
-  // so the extension is enough here. this was the dec 9 audio failure:
-  // a clip with no reported type never reached the server at all.
-  if (!t && /\.(txt|json|mp3|wav|m4a|ogg|flac|opus|caf|aac|aiff|amr|mp4|webm|mov|mkv)$/i.test(file.name || '')) return true;
+  if (/\.(txt|json|mp3|wav|m4a|ogg|flac|opus|caf|aac|aiff|amr|wma|mp4|webm|mov|mkv)$/i.test(name)) return true;
+  // no type at all: the browser can't say, so the up-service decides —
+  // it sniffs content and 415s what it doesn't take, with the error
+  // shown at send time. this was the dec 9 m4a failure: ios reports
+  // no type for audio, and the old gate dropped the clip silently —
+  // no server log, no error, nothing staged. a silent drop is worse
+  // than a visible server rejection, so when in doubt, stage it.
+  if (!t) return true;
+  // a type the browser DOES report that isn't media or text is a real
+  // no (pdf, zip, office docs...).
   return false;
 }
 
@@ -641,14 +661,76 @@ function isVideoFile(file) {
   return !file.type && /\.(mp4|webm|mov|mkv)$/i.test(file.name || '');
 }
 
+function isAudioFile(file) {
+  if (!file) return false;
+  if (file.type && file.type.startsWith('audio/')) return true;
+  if ((file.type || '').toLowerCase().includes('audio')) return true;
+  return !file.type && /\.(mp3|wav|m4a|ogg|flac|opus|caf|aac|aiff|amr|wma)$/i.test(file.name || '');
+}
+
+// a rough waveform for staged audio: decode the file in an offline
+// context and draw the peaks on a small canvas. preview only — the
+// upload still sends the original file, and a file the browser can't
+// decode (amr, wma) or that's too big to decode safely on a phone
+// just keeps the ♪ chip. decode runs at stage time so the waveform
+// is there by the time he looks; a failure is silent by design.
+const WAVE_MAX_BYTES = 10 * 1024 * 1024;
+const WAVE_PEAKS = 48;
+
+async function computePeaks(file) {
+  const ctx = new OfflineAudioContext(1, 1, 44100);
+  const buf = await file.arrayBuffer();
+  const audio = await ctx.decodeAudioData(buf);
+  const data = audio.getChannelData(0);
+  const peaks = [];
+  const step = Math.max(1, Math.floor(data.length / WAVE_PEAKS));
+  for (let i = 0; i < WAVE_PEAKS; i++) {
+    let max = 0;
+    const start = i * step;
+    const end = Math.min(start + step, data.length);
+    for (let j = start; j < end; j += Math.max(1, Math.floor(step / 32))) {
+      const v = Math.abs(data[j]);
+      if (v > max) max = v;
+    }
+    peaks.push(max);
+  }
+  return peaks;
+}
+
+function drawWave(canvas, peaks) {
+  const dpr = window.devicePixelRatio || 1;
+  const w = 160, h = 48;
+  canvas.width = w * dpr;
+  canvas.height = h * dpr;
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+  const color = getComputedStyle(document.documentElement).getPropertyValue('--green').trim() || '#39ff6a';
+  ctx.fillStyle = color;
+  const bw = w / peaks.length;
+  for (let i = 0; i < peaks.length; i++) {
+    const bh = Math.max(2, peaks[i] * h);
+    ctx.fillRect(i * bw + bw * 0.2, (h - bh) / 2, bw * 0.6, bh);
+  }
+}
+
 function attachFiles(files) {
   let rejected = false;
   for (const file of files || []) {
     if (!isUploadable(file)) { rejected = true; continue; }
     const url = (file.type.startsWith('image/') || isVideoFile(file)) ? URL.createObjectURL(file) : null;
-    pendingFiles.push({ file, url });
+    const entry = { file, url, peaks: null };
+    pendingFiles.push(entry);
+    // audio gets a waveform if the browser can decode it in reasonable
+    // memory — the entry is already staged, the peaks land when the
+    // decode finishes and the preview re-renders.
+    if (isAudioFile(file) && file.size <= WAVE_MAX_BYTES) {
+      computePeaks(file).then((peaks) => {
+        entry.peaks = peaks;
+        renderPreview();
+      }).catch(() => { /* keeps the ♪ chip */ });
+    }
   }
-  if (rejected) setUploadStatus('upload: only images, audio, video, text and json — jpeg, png, webp, gif, heic, mp3, wav, ogg, m4a, mp4, webm, mov, txt, json.');
+  if (rejected) setUploadStatus('upload: only images, audio, video, text and json — jpeg, png, webp, gif, heic, mp3, wav, ogg, m4a, wma, mp4, webm, mov, txt, json.');
   renderPreview();
   msgInput.focus();
 }
@@ -689,8 +771,18 @@ function renderPreview() {
     } else {
       const chip = document.createElement('span');
       chip.className = 'preview-file';
-      const isAudio = entry.file.type && entry.file.type.startsWith('audio/');
+      const isAudio = isAudioFile(entry.file);
       chip.textContent = (isAudio ? '♪ ' : '') + (entry.file.name || (isAudio ? 'audio file' : 'text file'));
+      // audio with decoded peaks gets a rough waveform above the
+      // filename chip; without peaks (still decoding, undecodable
+      // format, or over the decode cap) it's just the chip.
+      if (isAudio && entry.peaks) {
+        item.className = 'preview-item preview-item-audio';
+        const wave = document.createElement('canvas');
+        wave.className = 'preview-wave';
+        item.appendChild(wave);
+        drawWave(wave, entry.peaks);
+      }
       item.appendChild(chip);
     }
     const x = document.createElement('button');
@@ -702,6 +794,7 @@ function renderPreview() {
     item.appendChild(x);
     attachPreview.appendChild(item);
   }
+  updateSendState();
   // descriptions are opt-in and off by default: when an image is
   // staged, offer the toggle here — nowhere else, so the composer
   // stays clean. the choice persists in localStorage.

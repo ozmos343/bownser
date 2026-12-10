@@ -220,7 +220,7 @@ the up-service is a small fastapi app on the cloudzy box
 22-only and caddy took 443). repo `/srv/projects/up`, local-only git,
 not pushed to github. it sniffs the content (images jpeg/png/webp/
 gif/heic by magic bytes, audio mp3/wav/flac/ogg/m4a/opus/caf/aac/
-aiff/amr the same, video mp4/webm/mov/mkv — mp4 vs m4a decided by
+aiff/amr/wma the same, video mp4/webm/mov/mkv — mp4 vs m4a decided by
 the video track in the moov box, not the ftyp brand — text as utf-8,
 json as valid json — never the filename), stores it at
 `files/<16-hex-id>.<ext>` with a `<id>.meta.json` sidecar. audio is
@@ -248,8 +248,11 @@ one — ctrl+v on desktop, paste from the clipboard on mobile, both
 read `clipboardData` items. none of that sends anything: pick / drop /
 paste only *stages* the file on the composer, with a small preview —
 a thumbnail for images, a first-frame video preview for video, a
-filename chip for audio and text files — and an × on each to drop it
-before sending. when an image is staged the preview strip also shows
+rough waveform above the filename chip for audio (a canvas drawn
+from 48 peaks decoded in an offline audio context at stage time;
+chip alone when the browser can't decode the format — amr, wma —
+or the file is over the 10mb decode cap), a filename chip for text
+files — and an × on each to drop it before sending. when an image is staged the preview strip also shows
 a `describe images` checkbox (off by default, persisted in
 localStorage) — the only place the describe opt-in lives, so the
 composer stays clean. send (enter, or the send button) uploads
@@ -263,11 +266,17 @@ stays staged, so send can be hit again to retry it. the sent url
 linkifies via the existing `linkifyText`, and the send api / daemon
 are untouched — the file post is an ordinary `/send` message, one
 line, optimistic pending row until the daemon echo arrives. switching
-channel or logging out drops staged files. a file the browser reports
-with no type (the ios files app does this for audio) is accepted by
-extension — the up-service re-validates by content anyway. that was
-the dec 9 audio failure: a clip with no reported type never reached
-the server at all.
+channel or logging out drops staged files. staging is default-allow:
+a file the browser reports with no type (the ios files app does this
+for audio) or with a type the ui doesn't recognise (a uti like
+public.mpeg-4-audio instead of a mime type) is staged anyway, and
+the up-service sniffs the content and 415s what it doesn't take,
+with the error shown at send time — a silent drop is worse than a
+visible server rejection. that was the dec 9 m4a failure: a clip with
+no reported type never reached the server at all, no error, nothing
+staged. the send button is disabled (no background, darkened) until
+there is something to send — text in the box or a staged file — so
+it can't be tapped on an empty composer.
 
 tap to mention: every chat row is tappable — tap one and its author
 lands in the composer as a mention (`nick: `, the irc address form).
