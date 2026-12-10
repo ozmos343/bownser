@@ -128,7 +128,7 @@ code { font-family: var(--mono); color: var(--amber); font-size: 12px; }
 .msg .mprefix.tier-owner, .msg .mprefix.tier-admin { color: var(--amber); }
 .msg .body { color: var(--text); }
 .msg .body a { color: var(--cyan); text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; }
-.msg.action .nick, .msg.action .body { color: var(--pink); font-style: italic; }
+.msg.action .ts, .msg.action .nick, .msg.action .body { color: var(--pink); font-style: italic; }
 .msg.out .nick { color: var(--amber); }
 .msg.out .body { color: #ffe1a8; }
 .msg.out.pending { opacity: .55; }
@@ -167,6 +167,9 @@ code { font-family: var(--mono); color: var(--amber); font-size: 12px; }
 .attach-preview[hidden] { display: none; }
 .preview-item { position: relative; flex: 0 0 auto; }
 .preview-item img { display: block; width: 64px; height: 64px; object-fit: cover; border-radius: 4px; border: 1px solid var(--line); }
+.preview-video { display: block; width: 64px; height: 64px; object-fit: cover; border-radius: 4px; border: 1px solid var(--line); }
+.describe-toggle { display: flex; align-items: center; gap: 4px; padding: 8px 4px; color: var(--muted); font-size: 12px; cursor: pointer; }
+.describe-toggle input { accent-color: var(--green); }
 .preview-file { display: flex; align-items: center; max-width: 200px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 4px; background: var(--pane); color: var(--text); font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .preview-remove { position: absolute; top: -7px; right: -7px; width: 20px; height: 20px; padding: 0; border-radius: 50%; background: var(--pane); color: var(--text); border: 1px solid var(--line); font-size: 13px; line-height: 1; }
 /* drag-over highlight on the whole chat panel (log + composer). */

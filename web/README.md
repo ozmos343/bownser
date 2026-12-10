@@ -197,7 +197,7 @@ curl -s -b cookies.txt https://casuconsulto.click/api/bouncer/upload-token
 # expired token.
 ```
 
-## image + audio + text + json uploads
+## image + audio + video + text + json uploads
 
 the ui never uploads to vercel: it mints a token, posts the file
 straight to the up-service, then sends the result as one chat message.
@@ -205,11 +205,13 @@ straight to the up-service, then sends the result as one chat message.
 ```
 browser --GET--> /api/bouncer/upload-token   (ui session, 10-min token)
 browser --POST-> https://up.casuconsulto.click/upload
-                 multipart {file, token}
-                 (images 10mb, audio 50mb, text/json 5mb)
+                 multipart {file, token, describe?}
+                 (images 10mb, audio 50mb, video 100mb, text/json 5mb)
 browser --POST-> /api/bouncer/send  "<url> — <description>"
                  (just the url when description is null — always,
-                 for audio/text/json, which the service does not describe)
+                 for audio/video/text/json, which the service never
+                 describes, and for images when the describe toggle
+                 is off)
 ```
 
 the up-service is a small fastapi app on the cloudzy box
@@ -217,41 +219,55 @@ the up-service is a small fastapi app on the cloudzy box
 443 — no port in the url since dec 9, 2026, when sshd was moved to
 22-only and caddy took 443). repo `/srv/projects/up`, local-only git,
 not pushed to github. it sniffs the content (images jpeg/png/webp/
-gif/heic by magic bytes, audio mp3/wav/flac/ogg/m4a/opus the same,
-text as utf-8, json as valid json — never the filename), stores it
-as-is at `files/<16-hex-id>.<ext>` with a `<id>.meta.json` sidecar,
-and describes images in one sentence via the 343 harness — a describe
-failure never fails the upload, `description` just comes back null.
-serving is one path per modality, no extension in the url:
-`GET /img/<id>`, `/audio/<id>`, `/txt/<id>` (json is text — it lives
-under `/txt/`, served as `application/json`; the old
-`GET /<id>.<ext>` shape still works); `GET /<id>.json` the sidecar,
-`GET /health` is `{"ok": true}`. the shared secret
+gif/heic by magic bytes, audio mp3/wav/flac/ogg/m4a/opus/caf/aac/
+aiff/amr the same, video mp4/webm/mov/mkv — mp4 vs m4a decided by
+the video track in the moov box, not the ftyp brand — text as utf-8,
+json as valid json — never the filename), stores it at
+`files/<16-hex-id>.<ext>` with a `<id>.meta.json` sidecar. audio is
+transcoded to mp3 on the way in (ffmpeg, unless already mp3 or the
+transcode fails — then the original is stored as-is), so every audio
+link plays anywhere. images are described in one sentence via the
+343 harness ONLY when the upload posts `describe=1` (opt-in, off by
+default) — a describe failure never fails the upload, `description`
+just comes back null. serving is one path per modality, no extension
+in the url: `GET /img/<id>`, `/audio/<id>`, `/vid/<id>`, `/txt/<id>`
+(json is text — it lives under `/txt/`, served as `application/json`;
+the old `GET /<id>.<ext>` shape still works); `GET /<id>.json` the
+sidecar, `GET /health` is `{"ok": true}`. the shared secret
 `UPLOAD_TOKEN_SECRET` lives in `/srv/projects/up/up.env` on the box
 (600, oz-owned) and as a secret env var on the vercel project — the
-same value both sides, set once, never printed anywhere.
+same value both sides, set once, never printed anywhere. video is
+100mb not 200 — the box has 1gb of ram and the upload is read into
+memory, so a 200mb cap oom-killed the test (dec 9).
 
 the ui flow (hardchats/app.js): 📎 opens a hidden `<input
-type="file" accept="image/*,audio/*" multiple>`; dropping a file on
-the log / composer works too (the whole chat panel is the drop zone,
-so it works at phone width), and so does pasting one — ctrl+v on
-desktop, paste from the clipboard on mobile, both read
-`clipboardData` items. none of that sends anything: pick / drop /
+type="file" accept="image/*,audio/*,video/*,.txt,.json" multiple>`;
+dropping a file on the log / composer works too (the whole chat panel
+is the drop zone, so it works at phone width), and so does pasting
+one — ctrl+v on desktop, paste from the clipboard on mobile, both
+read `clipboardData` items. none of that sends anything: pick / drop /
 paste only *stages* the file on the composer, with a small preview —
-a thumbnail for images, a filename chip for audio and text files —
-and an × on each to drop it before sending. send (enter, or the send
-button) uploads
+a thumbnail for images, a first-frame video preview for video, a
+filename chip for audio and text files — and an × on each to drop it
+before sending. when an image is staged the preview strip also shows
+a `describe images` checkbox (off by default, persisted in
+localStorage) — the only place the describe opt-in lives, so the
+composer stays clean. send (enter, or the send button) uploads
 the staged files one at a time, in order, one message per file,
 after any typed text. a clipboard with no file in it is a plain text
 paste and is never intercepted. the status line shows `uploading…`
-then `describing…` while an image runs (audio skips the describing
-step — there is no description — and sends just the url); any failure
-shows a plain error there and the file stays staged, so send can be
-hit again to retry it. the sent url linkifies via the existing
-`linkifyText`, and the send api / daemon are untouched — the file
-post is an ordinary `/send` message, one line, optimistic pending
-row until the daemon echo arrives. switching channel or logging out
-drops staged files.
+then `describing…` while an image runs with the toggle on (everything
+else skips the describing step — there is no description — and sends
+just the url); any failure shows a plain error there and the file
+stays staged, so send can be hit again to retry it. the sent url
+linkifies via the existing `linkifyText`, and the send api / daemon
+are untouched — the file post is an ordinary `/send` message, one
+line, optimistic pending row until the daemon echo arrives. switching
+channel or logging out drops staged files. a file the browser reports
+with no type (the ios files app does this for audio) is accepted by
+extension — the up-service re-validates by content anyway. that was
+the dec 9 audio failure: a clip with no reported type never reached
+the server at all.
 
 tap to mention: every chat row is tappable — tap one and its author
 lands in the composer as a mention (`nick: `, the irc address form).
@@ -282,9 +298,12 @@ where it is the address. switching channel or logging out clears it.
 - channel sidebar (horizontal bar on mobile), daemon status pill
   (online / stale / offline + nick, server, seconds since heartbeat).
 - message log: timestamp, nick, body; own messages amber with a
-  `you` nick, `/me` actions pink italic, joins/parts/quits/nicks/
-  modes/kicks muted system lines. auto-scrolls only while you are
-  already at the bottom.
+  `you` nick, joins/parts/quits/nicks/modes/kicks muted system lines.
+  auto-scrolls only while you are already at the bottom. `/me`
+  actions render as one line — `* @nick does the thing`, the whole
+  line (timestamp included) pink italic — not a nick column plus a
+  body that repeats the handle. (before dec 9 the row read
+  `nick * nick text` — the handle twice.)
 - user list (right column, collapsible on mobile): ops first, then
   halfops, voiced, plain, alphabetical inside each tier, with the
   `@` / `%` / `+` prefix; your own nick is highlighted. it polls
@@ -297,10 +316,12 @@ where it is the address. switching channel or logging out clears it.
 - file upload: 📎 before the send button, drop a file on the
   log / composer (whole chat panel is the drop zone, phone-width
   included), or paste one (ctrl+v / mobile clipboard paste while
-  the composer or chat panel is focused). images and audio both
-  accepted; token -> upload -> one `<url> — <description>` message
-  for images, just the url for audio (no description);
-  `uploading…` / `describing…` (images only) in the status line,
+  the composer or chat panel is focused). images, audio, video,
+  text and json accepted; token -> upload -> one
+  `<url> — <description>` message for images with the describe
+  toggle on, just the url otherwise (and always just the url for
+  audio/video/text/json); `uploading…` / `describing…` (images with
+  the toggle on only) in the status line,
   plain error there on failure, nothing sent. several pasted or
   dropped files go one at a time, one message per file. plain text
   paste into the composer is never intercepted. see file uploads

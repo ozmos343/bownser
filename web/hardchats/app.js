@@ -31,6 +31,8 @@ let authed = false;
 let uploadBusy = false;     // a file upload is in flight — the status line is its, not push's
 let pendingFiles = [];       // staged attachments: [{file, url}] — url is the preview object url, images only
 let mentionNick = null;      // the mention the composer currently carries, if any — the durable state behind the "nick: " in the box
+let describeImages = false;  // image descriptions are opt-in — off by default, persisted
+try { describeImages = localStorage.getItem('describeImages') === '1'; } catch { /* no storage */ }
 let selfNick = null;         // daemon nick, from the status pill — "you" in the user list
 let usersUpdatedAt = null;   // ts of the user-list snapshot currently shown
 // channel a notification tap (or a ?channel= link) asked for, applied
@@ -133,7 +135,13 @@ function renderMessage(m) {
   // first, so this innerHTML carries no markup from the message itself.
   body.innerHTML = linkifyText(m.type === 'action' ? `* ${prefix}${m.nick} ${m.text}` : m.text);
 
-  if (prefix) {
+  // actions are one line, not a nick column plus a body that repeats
+  // the handle: "* @nick does the thing", the whole line in the action
+  // color. (before this the row read "nick * nick text" — the handle
+  // twice.)
+  if (m.type === 'action') {
+    row.append(ts, body);
+  } else if (prefix) {
     const pre = document.createElement('span');
     pre.className = 'mprefix tier-' + (MODE_TIER[prefix] || 'plain');
     pre.textContent = prefix;
@@ -529,17 +537,19 @@ composer.addEventListener('submit', async (e) => {
 });
 
 // -------------------------------------------------------- file upload ---
-// pick (📎), drop, or paste stages an image, audio, text or json file
-// on the composer with a preview — nothing sends until send is hit. then,
-// per file: GET /api/bouncer/upload-token -> POST the file to the
-// up-service as multipart {file, token} -> on success, send ONE
-// message via the existing /send: "<url> — <description>" for images,
-// just the url for audio (there is no description — the up-service
-// describes images only). the sent url linkifies via linkifyText,
-// same as any pasted link. on any failure the status line says so in
-// plain text and the file stays staged, so send can be hit again to
-// retry it. the send api and the daemon are untouched. the up-service
-// lives at up.casuconsulto.click (no port — caddy holds 443 since dec 9);
+// pick (📎), drop, or paste stages an image, audio, video, text or
+// json file on the composer with a preview — nothing sends until send
+// is hit. then, per file: GET /api/bouncer/upload-token -> POST the
+// file to the up-service as multipart {file, token, describe?} -> on
+// success, send ONE message via the existing /send: "<url> —
+// <description>" for images when the describe toggle is on, just the
+// url otherwise (descriptions are opt-in, off by default — the
+// up-service only describes when describe=1, and never for audio,
+// video, text or json). the sent url linkifies via linkifyText, same
+// as any pasted link. on any failure the status line says so in plain
+// text and the file stays staged, so send can be hit again to retry
+// it. the send api and the daemon are untouched. the up-service lives
+// at up.casuconsulto.click (no port — caddy holds 443 since dec 9);
 // the status line doubles as the upload progress line while an upload
 // is running.
 
@@ -552,7 +562,7 @@ async function uploadFile(file) {
   if (!current) { setUploadStatus('upload: pick a channel first.'); return false; }
   const isImage = file && file.type && file.type.startsWith('image/');
   if (!isImage && !isUploadable(file)) {
-    setUploadStatus('upload: only images, audio, text and json — jpeg, png, webp, gif, heic, mp3, wav, ogg, m4a, txt, json.');
+    setUploadStatus('upload: only images, audio, video, text and json — jpeg, png, webp, gif, heic, mp3, wav, ogg, m4a, mp4, webm, mov, txt, json.');
     return false;
   }
   if (uploadBusy) return false;
@@ -567,9 +577,13 @@ async function uploadFile(file) {
     const form = new FormData();
     form.append('file', file);
     form.append('token', data.token);
-    // audio has no description: skip the describing state entirely,
+    // descriptions are opt-in (off by default): only ask for one when
+    // the toggle is on and this file is an image. audio, video, text
+    // and json never get described, so no describing state for them —
     // the upload goes straight to the send below.
-    if (isImage) setUploadStatus('describing…');
+    const wantDescribe = isImage && describeImages;
+    if (wantDescribe) form.append('describe', '1');
+    if (wantDescribe) setUploadStatus('describing…');
     const upRes = await fetch(data.uploadUrl, { method: 'POST', body: form });
     let upData = null;
     try { upData = await upRes.json(); } catch { /* non-json body */ }
@@ -577,7 +591,7 @@ async function uploadFile(file) {
       const detail = upData && (upData.detail || upData.error);
       throw new Error(detail || ('upload failed: ' + upRes.status));
     }
-    const text = (isImage && upData.description) ? upData.url + ' — ' + upData.description : upData.url;
+    const text = (wantDescribe && upData.description) ? upData.url + ' — ' + upData.description : upData.url;
     const sent = await api('/send', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -611,22 +625,30 @@ async function uploadFile(file) {
 function isUploadable(file) {
   if (!file) return false;
   const t = file.type || '';
-  if (t.startsWith('image/') || t.startsWith('audio/')) return true;
+  if (t.startsWith('image/') || t.startsWith('audio/') || t.startsWith('video/')) return true;
   if (t === 'text/plain' || t === 'application/json') return true;
-  // some systems report no type for .txt/.json — the up-service
-  // re-validates by content anyway, so the extension is enough here.
-  if (!t && /\.(txt|json)$/i.test(file.name || '')) return true;
+  // some systems report no type for a file (the ios files app does
+  // this for audio) — the up-service re-validates by content anyway,
+  // so the extension is enough here. this was the dec 9 audio failure:
+  // a clip with no reported type never reached the server at all.
+  if (!t && /\.(txt|json|mp3|wav|m4a|ogg|flac|opus|caf|aac|aiff|amr|mp4|webm|mov|mkv)$/i.test(file.name || '')) return true;
   return false;
+}
+
+function isVideoFile(file) {
+  if (!file) return false;
+  if (file.type && file.type.startsWith('video/')) return true;
+  return !file.type && /\.(mp4|webm|mov|mkv)$/i.test(file.name || '');
 }
 
 function attachFiles(files) {
   let rejected = false;
   for (const file of files || []) {
     if (!isUploadable(file)) { rejected = true; continue; }
-    const url = file.type.startsWith('image/') ? URL.createObjectURL(file) : null;
+    const url = (file.type.startsWith('image/') || isVideoFile(file)) ? URL.createObjectURL(file) : null;
     pendingFiles.push({ file, url });
   }
-  if (rejected) setUploadStatus('upload: only images, audio, text and json — jpeg, png, webp, gif, heic, mp3, wav, ogg, m4a, txt, json.');
+  if (rejected) setUploadStatus('upload: only images, audio, video, text and json — jpeg, png, webp, gif, heic, mp3, wav, ogg, m4a, mp4, webm, mov, txt, json.');
   renderPreview();
   msgInput.focus();
 }
@@ -651,7 +673,15 @@ function renderPreview() {
   for (const entry of pendingFiles) {
     const item = document.createElement('div');
     item.className = 'preview-item';
-    if (entry.url) {
+    if (entry.url && isVideoFile(entry.file)) {
+      const vid = document.createElement('video');
+      vid.src = entry.url;
+      vid.className = 'preview-video';
+      vid.muted = true;
+      vid.playsInline = true;
+      vid.preload = 'metadata';
+      item.appendChild(vid);
+    } else if (entry.url) {
       const img = document.createElement('img');
       img.src = entry.url;
       img.alt = entry.file.name || 'image to send';
@@ -671,6 +701,22 @@ function renderPreview() {
     x.addEventListener('click', () => removePending(entry));
     item.appendChild(x);
     attachPreview.appendChild(item);
+  }
+  // descriptions are opt-in and off by default: when an image is
+  // staged, offer the toggle here — nowhere else, so the composer
+  // stays clean. the choice persists in localStorage.
+  if (pendingFiles.some((e) => e.file.type && e.file.type.startsWith('image/'))) {
+    const label = document.createElement('label');
+    label.className = 'describe-toggle';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = describeImages;
+    box.addEventListener('change', () => {
+      describeImages = box.checked;
+      try { localStorage.setItem('describeImages', describeImages ? '1' : '0'); } catch { /* no storage */ }
+    });
+    label.append(box, document.createTextNode(' describe images'));
+    attachPreview.appendChild(label);
   }
 }
 
