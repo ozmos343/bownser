@@ -860,29 +860,76 @@ chatPanel.addEventListener('drop', (e) => {
 // paste: ctrl+v on desktop, paste from the clipboard on mobile —
 // same event path either way (mobile browsers fire paste on the
 // focused editable, i.e. the composer). read the clipboard items,
-// take image and audio files, stage them on the composer, same as
-// attach/drop — nothing sends until send is hit. a clipboard with no
-// file in it is a plain text paste: do nothing and never
+// take image, audio and video files, stage them on the composer,
+// same as attach/drop — nothing sends until send is hit. a clipboard
+// with no file in it is a plain text paste: do nothing and never
 // preventDefault, so text still lands in the composer untouched. the
 // listener is document-wide but only fires when the paste target is
 // inside the chat panel, or the page body itself (clicking the log
 // leaves focus on the body) — a paste into the join box or the
 // passcode field is never touched.
+//
+// ios is flaky about what a file paste actually delivers, so the
+// handler reads BOTH clipboardData.items and clipboardData.files
+// (some versions populate files while items comes back empty), and a
+// paste that clearly held a file but yielded nothing usable says so
+// in the status line instead of silently doing nothing — that was the
+// dec 9 m4a failure: paste an m4a, nothing stages, no error, no log.
+// a file that arrives as a file:// link (a string, not the file) gets
+// the same treatment: the page can't read a file:// url, so it says
+// to use 📎 instead of pasting the useless link into the box.
 document.addEventListener('paste', async (e) => {
   if (!authed || !current) return;
   const t = e.target;
   const inChat = t && (chatPanel.contains(t) || t === document.body || t === document.documentElement);
   if (!inChat) return;
-  const items = (e.clipboardData && e.clipboardData.items) || [];
+  const cd = e.clipboardData;
+  const items = (cd && cd.items) || [];
   const files = [];
+  const seen = new Set();
+  let rejected = false;
+  let nullFile = false;
+  let fileUrl = false;
+  let hasText = false;
+  const addFile = (f) => {
+    if (!f) return;
+    if (!isUploadable(f)) { rejected = true; return; }
+    const key = (f.name || '') + '|' + f.size + '|' + f.type;
+    if (seen.has(key)) return;
+    seen.add(key);
+    files.push(f);
+  };
   for (const item of items) {
-    if (item.kind !== 'file') continue;
-    const f = item.getAsFile();
-    if (f && isUploadable(f)) files.push(f);
+    if (item.kind === 'file') {
+      const f = item.getAsFile();
+      if (f) addFile(f);
+      else nullFile = true;
+    } else if (item.kind === 'string') {
+      if ((item.type || '').includes('text')) hasText = true;
+      if ((item.type || '').includes('file-url')) fileUrl = true;
+    }
   }
-  if (!files.length) return; // plain text paste: leave it alone
-  e.preventDefault();
-  attachFiles(files);
+  const dtFiles = (cd && cd.files) || [];
+  for (const f of dtFiles) addFile(f);
+  if (files.length) {
+    e.preventDefault();
+    attachFiles(files);
+    return;
+  }
+  if (fileUrl) {
+    e.preventDefault();
+    setUploadStatus('paste: that came through as a file link, not the file — use 📎 to pick it instead.');
+    return;
+  }
+  if (rejected) {
+    setUploadStatus('upload: only images, audio, video, text and json — jpeg, png, webp, gif, heic, mp3, wav, ogg, m4a, wma, mp4, webm, mov, txt, json.');
+    return;
+  }
+  // a clipboard that held only file-ish things and yielded nothing is
+  // a failure worth naming; a plain text paste never reaches here.
+  if ((nullFile || items.length) && !hasText) {
+    setUploadStatus('paste: the file didn\'t come through — try 📎 instead.');
+  }
 });
 
 usersToggle.addEventListener('click', () => {
