@@ -276,7 +276,17 @@ visible server rejection. that was the dec 9 m4a failure: a clip with
 no reported type never reached the server at all, no error, nothing
 staged. the send button is disabled (no background, darkened) until
 there is something to send — text in the box or a staged file — so
-it can't be tapped on an empty composer.
+it can't be tapped on an empty composer. **paste, dec 9 evening:**
+ios is flaky about what a file paste actually delivers, so the
+handler reads both `clipboardData.items` and `clipboardData.files`,
+and a paste that clearly held a file but yielded nothing usable says
+so in the status line (`paste: the file didn't come through — try 📎
+instead.`) instead of silently doing nothing — that was the dec 9
+m4a paste failure, still not reproduced on the vm. a file that
+arrives as a file:// link (a string, not the file) gets `paste: that
+came through as a file link, not the file — use 📎 to pick it
+instead.` — the page can't read a file:// url. plain text paste is
+never touched by any of this.
 
 tap to mention: every chat row is tappable — tap one and its author
 lands in the composer as a mention (`nick: `, the irc address form).
